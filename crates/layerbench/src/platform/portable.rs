@@ -31,8 +31,10 @@ pub fn run_all_suites(
     screenshot_path: &Path,
     opts: &RunOptions,
 ) -> GauntletOutput {
-    let mut host = HostMetadata::default();
-    host.gpu_adapter = "Portable Reference Rasterizer".to_string();
+    let host = HostMetadata {
+        gpu_adapter: "Portable Reference Rasterizer".to_string(),
+        ..HostMetadata::default()
+    };
     let mut screenshot = ScreenshotMeta::default();
     let mut suites = Vec::with_capacity(8);
     let mut pak_cache: Option<AssetPack> = None;
