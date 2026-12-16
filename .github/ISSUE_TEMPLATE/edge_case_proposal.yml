@@ -1,0 +1,52 @@
+name: Edge-Case Test Proposal
+description: Propose a new Windows, D3D12, audio, VFS, or shader edge-case sub-check for LayerBench
+title: "[Edge Case] "
+labels: ["enhancement", "test-suite"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        LayerBench accepts pure-Rust (`std` + Win64 FFI) edge-case tests using 100% procedural math and zero external crates or copyrighted assets.
+
+  - type: dropdown
+    id: suite
+    attributes:
+      label: Target Suite
+      options:
+        - 01_pe64_loader_tls
+        - 02_cpu_threads_sync
+        - 03_exceptions_veh_guard
+        - 04_vfs_async_streaming
+        - 05_d3d12_dxgi_com
+        - 06_3d_scene_rendering_shaders
+        - 07_audio_spatial_48k
+        - 08_input_window_pacing
+    validations:
+      required: true
+
+  - type: input
+    id: api_surface
+    attributes:
+      label: Target API / Subsystem Behavior
+      description: Specific Win64, DXGI, D3D12, HLSL, WASAPI, XInput, or Winsock2 behavior to stress
+      placeholder: "ID3D12Device::CreatePlacedResource aliasing barrier between depth and color targets"
+    validations:
+      required: true
+
+  - type: textarea
+    id: pass_criteria
+    attributes:
+      label: Trigger & Deterministic Pass Criteria
+      description: Describe what edge case triggers bugs in compatibility layers or drivers, and how to assert pass/fail deterministically
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Policy Alignment
+      options:
+        - label: Uses zero external crates (`std` + direct platform FFI only)
+          required: true
+        - label: Uses 100% original procedural data (no commercial or copyrighted assets)
+          required: true

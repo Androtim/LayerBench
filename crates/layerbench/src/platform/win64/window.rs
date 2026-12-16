@@ -1,35 +1,41 @@
 //! Suite 08 & Interactive Mode:
-//! Win32 CreateWindowExW resize lifecycle, XInput 4-slot probe, Winsock2 loopback TCP probe,
-//! closed-loop 60 FPS frame pacer, and live `--interactive` 3D window.
+//! Win32 CreateWindowExW + message pump, 0x0 minimized survival, rapid resize storm,
+//! XInput 4-slot GetState/SetState, Winsock2 TCP/UDP/non-blocking, closed-loop 60 FPS pacer,
+//! and live `--interactive` 3D window.
 
 use super::d3d12_scene::D3d12SceneRenderer;
 use super::ffi::{
     AF_INET, AdjustWindowRectEx, BITMAPINFO, BITMAPINFOHEADER, BeginPaint,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CW_USEDEFAULT, CloseHandle, CreateWaitableTimerExW,
     CreateWindowExW, DIB_RGB_COLORS, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    ERROR_DEVICE_NOT_CONNECTED, EndPaint, GetAsyncKeyState, GetClientRect, GetDC, GetModuleHandleW,
-    HWND, INVALID_SOCKET, IPPROTO_TCP, LPARAM, LRESULT, LoadCursorW, MSG, PAINTSTRUCT, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, QpcClock, RECT, RegisterClassExW, ReleaseDC, SOCK_STREAM,
-    SOCKADDR_IN, SOCKET, SOCKET_ERROR, SRCCOPY, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SetWaitableTimer, SetWindowPos, SetWindowTextW, ShowWindow, Sleep,
-    StretchDIBits, TIMER_ALL_ACCESS, TranslateMessage, UnregisterClassW, VK_A, VK_D, VK_DOWN, VK_E,
-    VK_ESCAPE, VK_LEFT, VK_Q, VK_R, VK_RIGHT, VK_S, VK_SPACE, VK_UP, VK_W, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_SIZE, WNDCLASSEXW, WPARAM, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE, WSACleanup, WSADATA, WSAStartup, WaitForSingleObject, XINPUT_STATE, accept, bind,
-    closesocket, connect, getsockname, listen, load_xinput_get_state, recv, send, socket, to_wide,
+    ERROR_DEVICE_NOT_CONNECTED, EndPaint, FD_SET, FIONBIO, GetAsyncKeyState, GetClientRect, GetDC,
+    GetModuleHandleW, HWND, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, IsIconic, LPARAM, LRESULT,
+    LoadCursorW, MINMAXINFO, MSG, PAINTSTRUCT, PM_REMOVE, PeekMessageW, PostQuitMessage, QpcClock,
+    RECT, RegisterClassExW, ReleaseDC, SOCK_DGRAM, SOCK_STREAM, SOCKADDR_IN, SOCKET, SOCKET_ERROR,
+    SRCCOPY, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SendMessageW, SetWaitableTimer, SetWindowPos, SetWindowTextW, ShowWindow, Sleep,
+    StretchDIBits, TIMER_ALL_ACCESS, TIMEVAL, TranslateMessage, UnregisterClassW, VK_A, VK_D,
+    VK_DOWN, VK_E, VK_ESCAPE, VK_LEFT, VK_Q, VK_R, VK_RIGHT, VK_S, VK_SPACE, VK_UP, VK_W, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_USER,
+    WNDCLASSEXW, WPARAM, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WSACleanup, WSADATA, WSAEWOULDBLOCK,
+    WSAGetLastError, WSAStartup, WaitForSingleObject, XINPUT_STATE, XINPUT_VIBRATION, accept, bind,
+    closesocket, connect, getsockname, ioctlsocket, listen, load_xinput_get_state,
+    load_xinput_set_state, recv, recvfrom, select, send, sendto, socket, to_wide,
 };
 use super::{sync, veh};
 use crate::audio::run_spatial_audio_engine;
 use crate::json::JsonValue;
+use crate::math::Mat4;
 use crate::pak::{decode_mesh_bundle, decode_texture, ensure_and_verify_pak};
-use crate::platform::SuiteResult;
-use crate::scene::{CameraParams, SceneTextures, render_reference_scene};
+use crate::platform::{CheckRecorder, SuiteResult};
+use crate::scene::{CameraParams, SceneTextures, build_frame_constants, render_reference_scene};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static PROBE_LAST_W: AtomicU32 = AtomicU32::new(0);
 static PROBE_LAST_H: AtomicU32 = AtomicU32::new(0);
+static PROBE_MINIMIZED_SEEN: AtomicBool = AtomicBool::new(false);
 static PROBE_DESTROYED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn probe_wnd_proc(
@@ -39,13 +45,25 @@ unsafe extern "system" fn probe_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_GETMINMAXINFO => {
+            if lparam != 0 {
+                let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+                mmi.ptMaxTrackSize.x = 4096;
+                mmi.ptMaxTrackSize.y = 4096;
+            }
+            0
+        }
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as u32;
             let h = ((lparam >> 16) & 0xFFFF) as u32;
             PROBE_LAST_W.store(w, Ordering::SeqCst);
             PROBE_LAST_H.store(h, Ordering::SeqCst);
+            if w == 0 && h == 0 {
+                PROBE_MINIMIZED_SEEN.store(true, Ordering::SeqCst);
+            }
             0
         }
+        m if m == WM_USER + 1 => (wparam as isize).wrapping_add(lparam),
         WM_DESTROY => {
             PROBE_DESTROYED.store(true, Ordering::SeqCst);
             0
@@ -54,57 +72,329 @@ unsafe extern "system" fn probe_wnd_proc(
     }
 }
 
-pub fn run_suite() -> SuiteResult {
+struct ProbeWindow {
+    hwnd: HWND,
+    class_name: Vec<u16>,
+    hinst: super::ffi::HINSTANCE,
+}
+
+impl ProbeWindow {
+    fn create(width: i32, height: i32) -> Result<Self, String> {
+        PROBE_LAST_W.store(0, Ordering::SeqCst);
+        PROBE_LAST_H.store(0, Ordering::SeqCst);
+        PROBE_MINIMIZED_SEEN.store(false, Ordering::SeqCst);
+        PROBE_DESTROYED.store(false, Ordering::SeqCst);
+
+        let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+        let class_name = to_wide("LayerBenchProbeWndClass");
+        let title = to_wide("LayerBench Probe");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(probe_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: ptr::null_mut(),
+            hCursor: unsafe { LoadCursorW(ptr::null_mut(), 32512usize as *const u16) },
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+        if unsafe { RegisterClassExW(&wc) } == 0 {
+            return Err("RegisterClassExW failed".to_string());
+        }
+        let (ow, oh) = adjust_window_outer_size(width, height);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                ow,
+                oh,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinst,
+                ptr::null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            unsafe { UnregisterClassW(class_name.as_ptr(), hinst) };
+            return Err("CreateWindowExW failed".to_string());
+        }
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        pump_messages_briefly();
+        Ok(Self {
+            hwnd,
+            class_name,
+            hinst,
+        })
+    }
+}
+
+impl Drop for ProbeWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                DestroyWindow(self.hwnd);
+            }
+            pump_messages_briefly();
+        }
+        unsafe {
+            UnregisterClassW(self.class_name.as_ptr(), self.hinst);
+        }
+    }
+}
+
+struct WsaGuard(bool);
+impl Drop for WsaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                WSACleanup();
+            }
+        }
+    }
+}
+
+pub fn run_suite(torture: bool) -> SuiteResult {
     let clock = QpcClock::new();
     let t0 = clock.now_ticks();
-    let mut errors = Vec::new();
+    let mut rec = CheckRecorder::with_capacity(9);
 
-    // 1. Live Win32 CreateWindowExW + Resize lifecycle (1280x720 -> 960x540 -> 1280x720)
+    // Hold a probe window across checks 1..3 cleanly
+    let win_opt = ProbeWindow::create(1280, 720);
+
+    // 1. CreateWindowExW + message pump responsiveness
+    rec.record(
+        "win32_create_message_pump",
+        "CreateWindowExW & Message Pump Responsiveness",
+        || {
+            let win = win_opt.as_ref().map_err(|e| e.clone())?;
+            let sz = get_client_size(win.hwnd);
+            let echo = unsafe { SendMessageW(win.hwnd, WM_USER + 1, 0x1000, 0x0234) };
+            pump_messages_briefly();
+            if sz != (1280, 720) || echo != 0x1234 {
+                return Err(format!(
+                    "Window init/echo mismatch: size={sz:?}, echo=0x{echo:x}"
+                ));
+            }
+            Ok(format!("1280x720 created, WM_USER echo=0x{echo:x}"))
+        },
+    );
+
+    // 2. 0x0 minimized window survival (SW_MINIMIZE + divide-by-zero safety)
+    rec.record(
+        "win32_minimized_0x0_survival",
+        "0x0 Minimized Window Survival (0 Div-By-Zero)",
+        || {
+            let win = win_opt.as_ref().map_err(|e| e.clone())?;
+            unsafe { ShowWindow(win.hwnd, SW_MINIMIZE) };
+            pump_messages_briefly();
+            let min_sz = get_client_size(win.hwnd);
+            let iconic = unsafe { IsIconic(win.hwnd) } != 0;
+            let fc = build_frame_constants(min_sz.0, min_sz.1, &CameraParams::default(), Mat4::IDENTITY);
+            let finite_ok = fc.view_proj.iter().all(|v| v.is_finite())
+                && fc.render_params.iter().all(|v| v.is_finite());
+
+            unsafe { ShowWindow(win.hwnd, SW_RESTORE) };
+            pump_messages_briefly();
+            let restored = get_client_size(win.hwnd);
+
+            if (!iconic && min_sz != (0, 0)) || !finite_ok || restored != (1280, 720) {
+                return Err(format!(
+                    "Minimized survival issue: min={min_sz:?}, iconic={iconic}, finite={finite_ok}, restored={restored:?}"
+                ));
+            }
+            Ok(format!(
+                "min={min_sz:?} (iconic={iconic}, wm_size_0x0={}) -> restored {restored:?}",
+                PROBE_MINIMIZED_SEEN.load(Ordering::SeqCst)
+            ))
+        },
+    );
+
+    // 3. Rapid multi-size resize storm
     let mut resize_ok = false;
-    match test_win32_window_lifecycle() {
-        Ok(ok) => {
-            resize_ok = ok;
-            if !ok {
-                errors.push("Win32 window resize verification mismatch".to_string());
+    rec.record(
+        "win32_rapid_resize_storm",
+        "Rapid Multi-Size Resize Storm (to 1080p & back)",
+        || {
+            let win = win_opt.as_ref().map_err(|e| e.clone())?;
+            let sequence = [
+                (1280, 720),
+                (960, 540),
+                (640, 360),
+                (1920, 1080),
+                (1280, 720),
+            ];
+            let rounds = if torture { 3usize } else { 1usize };
+            for _ in 0..rounds {
+                for &(w, h) in &sequence {
+                    let (ow, oh) = adjust_window_outer_size(w, h);
+                    unsafe {
+                        SetWindowPos(
+                            win.hwnd,
+                            ptr::null_mut(),
+                            0,
+                            0,
+                            ow,
+                            oh,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    pump_messages_briefly();
+                    let cur = get_client_size(win.hwnd);
+                    if cur != (w as u32, h as u32) {
+                        return Err(format!("Resize target ({w},{h}) gave {cur:?}"));
+                    }
+                }
             }
-        }
-        Err(e) => errors.push(e),
-    }
+            resize_ok = true;
+            Ok(format!(
+                "{} resize transitions verified (640x360..1920x1080)",
+                sequence.len() * rounds
+            ))
+        },
+    );
+    drop(win_opt);
 
-    // 2. XInputGetState 4-slot probe
-    let (xinput_dll, xinput_connected) = probe_xinput_slots(&mut errors);
-
-    // 3. Winsock2 loopback TCP check
-    let ws2_ok = match test_winsock2_loopback() {
-        Ok(ok) => {
-            if !ok {
-                errors.push("Winsock2 loopback payload mismatch".to_string());
+    // 4. XInputGetState 4-slot poll (0..3)
+    let mut xinput_dll = "unavailable";
+    let mut xinput_connected = 0u32;
+    rec.record(
+        "xinput_4_slot_poll",
+        "XInputGetState 4-Slot Poll (0..3)",
+        || {
+            let Some((dll, get_state)) = load_xinput_get_state() else {
+                return Err("No xinput DLL available".to_string());
+            };
+            xinput_dll = dll;
+            let mut connected = 0u32;
+            for slot in 0..4u32 {
+                let mut st = XINPUT_STATE::default();
+                let res = unsafe { get_state(slot, &mut st) };
+                if res == 0 {
+                    connected += 1;
+                } else if res != ERROR_DEVICE_NOT_CONNECTED {
+                    return Err(format!(
+                        "XInputGetState(slot {slot}) unexpected error {res}"
+                    ));
+                }
             }
-            ok
-        }
-        Err(e) => {
-            errors.push(e);
-            false
-        }
-    };
+            xinput_connected = connected;
+            Ok(format!("{dll}: 4 slots polled ({connected} connected)"))
+        },
+    );
 
-    // 4. Closed-loop 60 FPS frame pacer (90 frames = ~1.5 s)
-    let pacer = run_closed_loop_pacer(&clock, 90);
-    if pacer.avg_fps < 30.0 || pacer.max_frame_ms > 250.0 {
-        errors.push(format!(
-            "Frame pacer out of bounds: avg={:.2} FPS, max={:.2} ms",
-            pacer.avg_fps, pacer.max_frame_ms
-        ));
-    }
+    // 5. XInputSetState rumble safety check
+    rec.record(
+        "xinput_set_state_rumble_safety",
+        "XInputSetState Rumble Safety Check",
+        || {
+            let Some((dll, set_state)) = load_xinput_set_state() else {
+                return Err("XInputSetState unavailable".to_string());
+            };
+            let vib = XINPUT_VIBRATION {
+                wLeftMotorSpeed: 0,
+                wRightMotorSpeed: 0,
+            };
+            for slot in 0..4u32 {
+                let res = unsafe { set_state(slot, &vib) };
+                if res != 0 && res != ERROR_DEVICE_NOT_CONNECTED {
+                    return Err(format!("XInputSetState(slot {slot}) error {res}"));
+                }
+            }
+            Ok(format!("{dll}: 4 slots zero-rumble safe"))
+        },
+    );
+
+    let mut wsa = WSADATA::default();
+    let wsa_ok = unsafe { WSAStartup(0x0202, &mut wsa) } == 0;
+    let _wsa_guard = WsaGuard(wsa_ok);
+
+    // 6. Winsock2 loopback TCP round-trip echo
+    let mut ws2_tcp_ok = false;
+    rec.record(
+        "winsock2_tcp_loopback",
+        "Winsock2 Loopback (127.0.0.1) TCP Echo",
+        || {
+            if !wsa_ok {
+                return Err("WSAStartup failed".to_string());
+            }
+            ws2_tcp_ok = test_winsock2_tcp_loopback()?;
+            if !ws2_tcp_ok {
+                return Err("Winsock2 TCP loopback payload mismatch".to_string());
+            }
+            Ok("127.0.0.1 TCP 64-byte roundtrip exact".to_string())
+        },
+    );
+
+    // 7. Winsock2 loopback UDP round-trip echo
+    rec.record(
+        "winsock2_udp_loopback",
+        "Winsock2 Loopback (127.0.0.1) UDP Echo",
+        || {
+            if !wsa_ok {
+                return Err("WSAStartup failed".to_string());
+            }
+            test_winsock2_udp_loopback()?;
+            Ok("127.0.0.1 UDP 64-byte datagram echo exact".to_string())
+        },
+    );
+
+    // 8. Winsock2 invalid / unroutable non-blocking error handling (0 hangs)
+    rec.record(
+        "winsock2_nonblocking_error_safety",
+        "Winsock2 Non-Blocking Error Handling (0 Hangs)",
+        || {
+            if !wsa_ok {
+                return Err("WSAStartup failed".to_string());
+            }
+            test_winsock2_nonblocking_safety(&clock)
+        },
+    );
+
+    // 9. Closed-loop 60 FPS frame-pacer (avg, 1% low, 0.1% low, jitter < 4%)
+    let pacer_frames = if torture { 180usize } else { 90usize };
+    let mut pacer = PacerMetrics::default();
+    rec.record(
+        "frame_pacer_60fps_jitter",
+        "Closed-Loop 60 FPS Pacer (Jitter < 4%)",
+        || {
+            pacer = run_closed_loop_pacer(&clock, pacer_frames);
+            if pacer.avg_fps < 55.0
+                || pacer.avg_fps > 65.0
+                || pacer.jitter_pct >= 4.0
+                || pacer.max_frame_ms > 250.0
+            {
+                return Err(format!(
+                    "Pacer out of spec: avg={:.2} FPS, jitter={:.2}%, max={:.2}ms",
+                    pacer.avg_fps, pacer.jitter_pct, pacer.max_frame_ms
+                ));
+            }
+            Ok(format!(
+                "{} frames: avg={:.2} FPS, 1%={:.2}, 0.1%={:.2}, jitter={:.2}%",
+                pacer.frames,
+                pacer.avg_fps,
+                pacer.one_pct_low_fps,
+                pacer.point_one_pct_low_fps,
+                pacer.jitter_pct
+            ))
+        },
+    );
 
     let elapsed_ms = clock.elapsed_ms(t0, clock.now_ticks());
-    let passed = errors.is_empty();
+    let passed = rec.all_passed();
 
     let mut details = JsonValue::object();
     details.push_field("window_resize_ok", JsonValue::from(resize_ok));
     details.push_field("xinput_dll", JsonValue::from(xinput_dll));
     details.push_field("xinput_connected_slots", JsonValue::from(xinput_connected));
-    details.push_field("winsock2_loopback_ok", JsonValue::from(ws2_ok));
+    details.push_field("winsock2_loopback_ok", JsonValue::from(ws2_tcp_ok));
     details.push_field("pacer_frames", JsonValue::from(pacer.frames));
     details.push_field("avg_fps", JsonValue::from(pacer.avg_fps));
     details.push_field(
@@ -116,17 +406,17 @@ pub fn run_suite() -> SuiteResult {
         JsonValue::from(pacer.point_one_pct_low_fps),
     );
     details.push_field("jitter_pct", JsonValue::from(pacer.jitter_pct));
-    if !errors.is_empty() {
-        details.push_field("errors", JsonValue::from(errors.join("; ")));
-    }
 
     let summary = if passed {
         format!(
-            "Resize OK, XInput={}, WS2 OK, {:.1} FPS (1%={:.1}, jitter={:.2}%)",
-            xinput_connected, pacer.avg_fps, pacer.one_pct_low_fps, pacer.jitter_pct
+            "Resize/0x0 OK, WS2 TCP+UDP OK, {:.1} FPS (jitter={:.2}%), {}/{} checks OK",
+            pacer.avg_fps,
+            pacer.jitter_pct,
+            rec.passed_count(),
+            rec.checks.len()
         )
     } else {
-        errors.join("; ")
+        rec.failure_summary()
     };
 
     SuiteResult {
@@ -135,6 +425,7 @@ pub fn run_suite() -> SuiteResult {
         passed,
         duration_ms: elapsed_ms,
         summary,
+        checks: rec.checks,
         details,
     }
 }
@@ -170,126 +461,6 @@ fn get_client_size(hwnd: HWND) -> (u32, u32) {
     ((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32)
 }
 
-fn test_win32_window_lifecycle() -> Result<bool, String> {
-    PROBE_LAST_W.store(0, Ordering::SeqCst);
-    PROBE_LAST_H.store(0, Ordering::SeqCst);
-    PROBE_DESTROYED.store(false, Ordering::SeqCst);
-
-    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
-    let class_name = to_wide("LayerBenchProbeWndClass");
-    let title = to_wide("LayerBench Probe");
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: 0,
-        lpfnWndProc: Some(probe_wnd_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: hinst,
-        hIcon: ptr::null_mut(),
-        hCursor: unsafe { LoadCursorW(ptr::null_mut(), 32512usize as *const u16) },
-        hbrBackground: ptr::null_mut(),
-        lpszMenuName: ptr::null(),
-        lpszClassName: class_name.as_ptr(),
-        hIconSm: ptr::null_mut(),
-    };
-    if unsafe { RegisterClassExW(&wc) } == 0 {
-        return Err("RegisterClassExW failed".to_string());
-    }
-
-    let (ow1, oh1) = adjust_window_outer_size(1280, 720);
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            ow1,
-            oh1,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            hinst,
-            ptr::null_mut(),
-        )
-    };
-    if hwnd.is_null() {
-        unsafe { UnregisterClassW(class_name.as_ptr(), hinst) };
-        return Err("CreateWindowExW failed".to_string());
-    }
-
-    unsafe {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
-    pump_messages_briefly();
-    let s1 = get_client_size(hwnd);
-
-    let (ow2, oh2) = adjust_window_outer_size(960, 540);
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            ptr::null_mut(),
-            0,
-            0,
-            ow2,
-            oh2,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-    pump_messages_briefly();
-    let s2 = get_client_size(hwnd);
-
-    let (ow3, oh3) = adjust_window_outer_size(1280, 720);
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            ptr::null_mut(),
-            0,
-            0,
-            ow3,
-            oh3,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-    pump_messages_briefly();
-    let s3 = get_client_size(hwnd);
-
-    unsafe {
-        DestroyWindow(hwnd);
-    }
-    pump_messages_briefly();
-    unsafe {
-        UnregisterClassW(class_name.as_ptr(), hinst);
-    }
-
-    let ok = s1 == (1280, 720)
-        && s2 == (960, 540)
-        && s3 == (1280, 720)
-        && PROBE_LAST_W.load(Ordering::SeqCst) == 1280
-        && PROBE_LAST_H.load(Ordering::SeqCst) == 720
-        && PROBE_DESTROYED.load(Ordering::SeqCst);
-    Ok(ok)
-}
-
-fn probe_xinput_slots(errors: &mut Vec<String>) -> (&'static str, u32) {
-    let Some((dll, get_state)) = load_xinput_get_state() else {
-        return ("unavailable", 0);
-    };
-    let mut connected = 0u32;
-    for slot in 0..4u32 {
-        let mut st = XINPUT_STATE::default();
-        let res = unsafe { get_state(slot, &mut st) };
-        if res == 0 {
-            connected += 1;
-        } else if res != ERROR_DEVICE_NOT_CONNECTED {
-            errors.push(format!(
-                "XInputGetState(slot {slot}) unexpected error {res}"
-            ));
-        }
-    }
-    (dll, connected)
-}
-
 struct SocketGuard(SOCKET);
 impl Drop for SocketGuard {
     fn drop(&mut self) {
@@ -301,66 +472,50 @@ impl Drop for SocketGuard {
     }
 }
 
-fn test_winsock2_loopback() -> Result<bool, String> {
-    let mut wsa = WSADATA::default();
-    if unsafe { WSAStartup(0x0202, &mut wsa) } != 0 {
-        return Err("WSAStartup failed".to_string());
+fn loopback_addr(port_be: u16) -> SOCKADDR_IN {
+    SOCKADDR_IN {
+        sin_family: AF_INET as u16,
+        sin_port: port_be,
+        sin_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+        sin_zero: [0; 8],
     }
-    struct WsaGuard;
-    impl Drop for WsaGuard {
-        fn drop(&mut self) {
-            unsafe {
-                WSACleanup();
-            }
-        }
-    }
-    let _wsa_guard = WsaGuard;
+}
 
+fn test_winsock2_tcp_loopback() -> Result<bool, String> {
     let listener = SocketGuard(unsafe { socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) });
     if listener.0 == INVALID_SOCKET {
-        return Err("Winsock2 listener socket failed".to_string());
+        return Err("Winsock2 TCP listener socket failed".to_string());
     }
-
-    let loopback_ip = u32::from_be_bytes([127, 0, 0, 1]).to_be();
-    let bind_addr = SOCKADDR_IN {
-        sin_family: AF_INET as u16,
-        sin_port: 0,
-        sin_addr: loopback_ip,
-        sin_zero: [0; 8],
-    };
     let addr_len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+    let bind_addr = loopback_addr(0);
     if unsafe { bind(listener.0, &bind_addr, addr_len) } == SOCKET_ERROR {
-        return Err("Winsock2 bind failed".to_string());
+        return Err("Winsock2 TCP bind failed".to_string());
     }
     if unsafe { listen(listener.0, 1) } == SOCKET_ERROR {
-        return Err("Winsock2 listen failed".to_string());
+        return Err("Winsock2 TCP listen failed".to_string());
     }
-
     let mut bound_addr = SOCKADDR_IN::default();
     let mut bound_len = addr_len;
     if unsafe { getsockname(listener.0, &mut bound_addr, &mut bound_len) } == SOCKET_ERROR {
         return Err("Winsock2 getsockname failed".to_string());
     }
-
     let client = SocketGuard(unsafe { socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) });
     if client.0 == INVALID_SOCKET {
-        return Err("Winsock2 client socket failed".to_string());
+        return Err("Winsock2 TCP client failed".to_string());
     }
     if unsafe { connect(client.0, &bound_addr, addr_len) } == SOCKET_ERROR {
-        return Err("Winsock2 loopback connect failed".to_string());
+        return Err("Winsock2 TCP loopback connect failed".to_string());
     }
-
     let mut peer_addr = SOCKADDR_IN::default();
     let mut peer_len = addr_len;
     let accepted = SocketGuard(unsafe { accept(listener.0, &mut peer_addr, &mut peer_len) });
     if accepted.0 == INVALID_SOCKET {
-        return Err("Winsock2 accept failed".to_string());
+        return Err("Winsock2 TCP accept failed".to_string());
     }
-
     let payload = b"LAYERBENCH_WS2_LOOPBACK_CONFORMANCE_PAYLOAD_64_BYTES_VERIFIED_OK";
-    let sent = unsafe { send(client.0, payload.as_ptr(), payload.len() as i32, 0) };
-    if sent != payload.len() as i32 {
-        return Err("Winsock2 send failed".to_string());
+    if unsafe { send(client.0, payload.as_ptr(), payload.len() as i32, 0) } != payload.len() as i32
+    {
+        return Err("Winsock2 TCP send failed".to_string());
     }
     let mut recv_buf = [0u8; 64];
     let mut got = 0usize;
@@ -374,14 +529,132 @@ fn test_winsock2_loopback() -> Result<bool, String> {
             )
         };
         if n <= 0 {
-            return Err("Winsock2 recv failed".to_string());
+            return Err("Winsock2 TCP recv failed".to_string());
         }
         got += n as usize;
     }
-
     Ok(&recv_buf == payload)
 }
 
+fn test_winsock2_udp_loopback() -> Result<(), String> {
+    let rx = SocketGuard(unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) });
+    let tx = SocketGuard(unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) });
+    if rx.0 == INVALID_SOCKET || tx.0 == INVALID_SOCKET {
+        return Err("Winsock2 UDP socket creation failed".to_string());
+    }
+    let addr_len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+    let bind_addr = loopback_addr(0);
+    if unsafe { bind(rx.0, &bind_addr, addr_len) } == SOCKET_ERROR {
+        return Err("Winsock2 UDP bind failed".to_string());
+    }
+    let mut rx_addr = SOCKADDR_IN::default();
+    let mut rx_len = addr_len;
+    if unsafe { getsockname(rx.0, &mut rx_addr, &mut rx_len) } == SOCKET_ERROR {
+        return Err("Winsock2 UDP getsockname failed".to_string());
+    }
+    let payload = b"LAYERBENCH_WS2_UDP_LOOPBACK_DATAGRAM_ROUNDTRIP_PAYLOAD_64_BYTES!";
+    let sent = unsafe {
+        sendto(
+            tx.0,
+            payload.as_ptr(),
+            payload.len() as i32,
+            0,
+            &rx_addr,
+            addr_len,
+        )
+    };
+    if sent != payload.len() as i32 {
+        return Err(format!("Winsock2 sendto failed ({})", unsafe {
+            WSAGetLastError()
+        }));
+    }
+    let mut buf = [0u8; 64];
+    let mut from = SOCKADDR_IN::default();
+    let mut from_len = addr_len;
+    let got = unsafe {
+        recvfrom(
+            rx.0,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            0,
+            &mut from,
+            &mut from_len,
+        )
+    };
+    if got != payload.len() as i32 || &buf != payload {
+        return Err(format!("Winsock2 UDP recvfrom mismatch: got={got}"));
+    }
+    Ok(())
+}
+
+fn test_winsock2_nonblocking_safety(clock: &QpcClock) -> Result<String, String> {
+    let t0 = clock.now_ticks();
+    // 1. Empty non-blocking UDP recvfrom must return WSAEWOULDBLOCK immediately
+    let udp = SocketGuard(unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) });
+    if udp.0 == INVALID_SOCKET {
+        return Err("Non-blocking UDP socket failed".to_string());
+    }
+    let mut nb: u32 = 1;
+    if unsafe { ioctlsocket(udp.0, FIONBIO, &mut nb) } == SOCKET_ERROR {
+        return Err("ioctlsocket(FIONBIO) failed".to_string());
+    }
+    let addr_len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+    let bind_addr = loopback_addr(0);
+    if unsafe { bind(udp.0, &bind_addr, addr_len) } == SOCKET_ERROR {
+        return Err("Non-blocking UDP bind failed".to_string());
+    }
+    let mut buf = [0u8; 32];
+    let mut from = SOCKADDR_IN::default();
+    let mut from_len = addr_len;
+    let r = unsafe { recvfrom(udp.0, buf.as_mut_ptr(), 32, 0, &mut from, &mut from_len) };
+    let r_err = unsafe { WSAGetLastError() };
+    if r != SOCKET_ERROR || r_err != WSAEWOULDBLOCK {
+        return Err(format!(
+            "Expected WSAEWOULDBLOCK(10035), got r={r}, err={r_err}"
+        ));
+    }
+
+    // 2. Non-blocking TCP connect to closed ephemeral loopback port + bounded select()
+    let closed_port_addr = {
+        let probe = SocketGuard(unsafe { socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) });
+        let mut sa = loopback_addr(0);
+        if probe.0 != INVALID_SOCKET && unsafe { bind(probe.0, &sa, addr_len) } != SOCKET_ERROR {
+            let mut l = addr_len;
+            unsafe { getsockname(probe.0, &mut sa, &mut l) };
+        }
+        sa
+    };
+    let tcp = SocketGuard(unsafe { socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) });
+    let mut nb2: u32 = 1;
+    unsafe { ioctlsocket(tcp.0, FIONBIO, &mut nb2) };
+    let conn_res = unsafe { connect(tcp.0, &closed_port_addr, addr_len) };
+    let conn_err = if conn_res == SOCKET_ERROR {
+        unsafe { WSAGetLastError() }
+    } else {
+        0
+    };
+    let mut except_fds = FD_SET {
+        fd_count: 1,
+        ..FD_SET::default()
+    };
+    except_fds.fd_array[0] = tcp.0;
+    let tv = TIMEVAL {
+        tv_sec: 0,
+        tv_usec: 30_000,
+    };
+    let sel = unsafe { select(0, ptr::null_mut(), ptr::null_mut(), &mut except_fds, &tv) };
+    let ms = clock.elapsed_ms(t0, clock.now_ticks());
+    if ms > 250.0 || sel < 0 {
+        return Err(format!(
+            "Non-blocking connect/select stalled: {ms:.1}ms, sel={sel}"
+        ));
+    }
+    Ok(format!(
+        "UDP=WSAEWOULDBLOCK({r_err}), closed TCP err={conn_err}, select={sel} in {ms:.1}ms"
+    ))
+}
+
+#[derive(Default)]
 struct PacerMetrics {
     frames: usize,
     avg_fps: f64,
@@ -440,7 +713,6 @@ fn run_closed_loop_pacer(clock: &QpcClock, frames: usize) -> PacerMetrics {
         prev_t = end_t;
 
         next_deadline += target_ticks;
-        // Clamp runaway drift if the host pauses momentarily
         if (end_t as f64) - next_deadline > target_ticks * 2.0 {
             next_deadline = end_t as f64 + target_ticks;
         }
@@ -679,8 +951,8 @@ pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
 
         // On-demand edge-case burst (`R`)
         if INTERACTIVE_BURST_REQ.swap(false, Ordering::SeqCst) {
-            let (s_res, _, _) = sync::run_suite();
-            let v_res = veh::run_suite();
+            let (s_res, _, _) = sync::run_suite(false);
+            let v_res = veh::run_suite(false);
             let a_ok = run_spatial_audio_engine(&pak, 25)
                 .map(|m| m.nan_or_inf_count == 0 && m.underruns == 0)
                 .unwrap_or(false);

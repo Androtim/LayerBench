@@ -1,0 +1,57 @@
+name: Hardware / Compatibility Layer Run Report
+description: Share LayerBench --auto results from native Windows, AnotherLayer, Wine, or Proton
+title: "[Hardware Report] "
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing hardware and compatibility-layer conformance results!
+        Attach or paste your `reports/layerbench-report.json` summary and highlight any failing sub-checks.
+
+  - type: input
+    id: version
+    attributes:
+      label: LayerBench Version
+      description: Output of `LayerBench.exe --version` or commit hash
+      placeholder: "0.2.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Execution Environment
+      options:
+        - Native Windows 10/11 (x86_64)
+        - AnotherLayer
+        - Wine / Wine-Staging
+        - Proton
+        - Other compatibility layer
+    validations:
+      required: true
+
+  - type: input
+    id: gpu_cpu
+    attributes:
+      label: Host OS, CPU & GPU / Driver
+      description: OS/kernel version, CPU model, GPU model, and driver / Vulkan ICD version
+      placeholder: "Windows 11 24H2 / Ryzen 9 7900X / RTX 4060 Ti (572.xx)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Console Summary & Failed Sub-Check IDs
+      description: Paste the `LayerBench --auto` console table and any `[FAIL]` sub-check lines
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: report_details
+    attributes:
+      label: Relevant `layerbench-report.json` Excerpt & Screenshot Notes
+      description: Paste failing suite JSON details and note if `layerbench_frame.png` had visual artifacts or SSIM mismatch
+      render: json

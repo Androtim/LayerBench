@@ -1,5 +1,7 @@
-//! `cargo xtask package` release builder for LayerBench (zero external dependencies).
+//! `cargo xtask` helper (`policy`, `package`) for LayerBench (zero external dependencies).
 
+mod policy;
+mod tar_gz;
 mod zip;
 
 use std::env;
@@ -19,13 +21,39 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 || args[1] != "package" {
-        println!("Usage: cargo xtask package [--version X.Y.Z]");
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        print_usage();
         return Ok(());
-    }
+    };
 
+    match cmd {
+        "policy" => {
+            let root = workspace_root()?;
+            let summary = policy::run_policy_checks(&root)?;
+            println!(
+                "[xtask policy] PASS: {} governance files verified, {} repo files scanned (0 external crates, 0 blobs > 2 MiB, 0 forbidden strings/secrets)",
+                summary.governance_files_verified, summary.files_scanned
+            );
+            Ok(())
+        }
+        "package" => run_package(&args[2..]),
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(format!("Unknown xtask subcommand: {other}")),
+    }
+}
+
+fn print_usage() {
+    println!("Usage:");
+    println!("  cargo xtask policy");
+    println!("  cargo xtask package [--version X.Y.Z]");
+}
+
+fn run_package(args: &[String]) -> Result<(), String> {
     let mut version = env!("CARGO_PKG_VERSION").to_string();
-    let mut i = 2usize;
+    let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--version" {
             i += 1;
@@ -86,39 +114,57 @@ fn run() -> Result<(), String> {
     let pak_bytes = fs::read(&pak_path).map_err(|e| format!("Read pak failed: {e}"))?;
     let readme_bytes =
         fs::read(root.join("README.md")).map_err(|e| format!("Read README.md failed: {e}"))?;
+    let credits_bytes =
+        fs::read(root.join("CREDITS.md")).map_err(|e| format!("Read CREDITS.md failed: {e}"))?;
     let mit_bytes =
         fs::read(root.join("LICENSE-MIT")).map_err(|e| format!("Read LICENSE-MIT failed: {e}"))?;
     let apache_bytes = fs::read(root.join("LICENSE-APACHE"))
         .map_err(|e| format!("Read LICENSE-APACHE failed: {e}"))?;
 
-    let zip_name = format!("LayerBench-v{version}-windows-x86_64.zip");
     let dist_dir = root.join("dist");
     fs::create_dir_all(&dist_dir).map_err(|e| format!("Create dist dir failed: {e}"))?;
-    let zip_path = dist_dir.join(&zip_name);
 
-    let zip_bytes = zip::build_zip(&[
-        (exe_name, &exe_bytes),
-        ("assets/layerbench_scene.pak", &pak_bytes),
-        ("README.md", &readme_bytes),
-        ("LICENSE-MIT", &mit_bytes),
-        ("LICENSE-APACHE", &apache_bytes),
-    ]);
-    fs::write(&zip_path, &zip_bytes).map_err(|e| format!("Write zip failed: {e}"))?;
+    let (archive_name, archive_bytes) = if cfg!(windows) {
+        let name = format!("LayerBench-v{version}-windows-x86_64.zip");
+        let bytes = zip::build_zip(&[
+            (exe_name, &exe_bytes),
+            ("assets/layerbench_scene.pak", &pak_bytes),
+            ("README.md", &readme_bytes),
+            ("CREDITS.md", &credits_bytes),
+            ("LICENSE-MIT", &mit_bytes),
+            ("LICENSE-APACHE", &apache_bytes),
+        ]);
+        (name, bytes)
+    } else {
+        let name = format!("LayerBench-v{version}-linux-x86_64.tar.gz");
+        let bytes = tar_gz::build_tar_gz(&[
+            (exe_name, 0o755, &exe_bytes),
+            ("assets/layerbench_scene.pak", 0o644, &pak_bytes),
+            ("README.md", 0o644, &readme_bytes),
+            ("CREDITS.md", 0o644, &credits_bytes),
+            ("LICENSE-MIT", 0o644, &mit_bytes),
+            ("LICENSE-APACHE", 0o644, &apache_bytes),
+        ])?;
+        (name, bytes)
+    };
 
-    let zip_sha = zip::sha256_hex(&zip_bytes);
+    let archive_path = dist_dir.join(&archive_name);
+    fs::write(&archive_path, &archive_bytes).map_err(|e| format!("Write archive failed: {e}"))?;
+
+    let archive_sha = zip::sha256_hex(&archive_bytes);
     let exe_sha = zip::sha256_hex(&exe_bytes);
     let pak_sha = zip::sha256_hex(&pak_bytes);
     let sums_path = dist_dir.join("SHA256SUMS.txt");
-    let sums_content = format!("{zip_sha}  {zip_name}\n");
+    let sums_content = format!("{archive_sha}  {archive_name}\n");
     fs::write(&sums_path, &sums_content)
         .map_err(|e| format!("Write SHA256SUMS.txt failed: {e}"))?;
 
     println!(
         "[xtask] Packaged: {} ({} bytes)",
-        zip_path.display(),
-        zip_bytes.len()
+        archive_path.display(),
+        archive_bytes.len()
     );
-    println!("[xtask]   {zip_name}: {zip_sha}");
+    println!("[xtask]   {archive_name}: {archive_sha}");
     println!(
         "[xtask]   {exe_name} ({} bytes): {exe_sha}",
         exe_bytes.len()

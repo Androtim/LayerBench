@@ -278,7 +278,7 @@ fn encode_length_distance(bw: &mut BitWriter, length: usize, distance: usize) {
     }
 }
 
-fn deflate_fixed_lz77(input: &[u8]) -> Vec<u8> {
+pub(crate) fn deflate_fixed_lz77(input: &[u8]) -> Vec<u8> {
     const HASH_SIZE: usize = 1 << 15;
     const HASH_MASK: usize = HASH_SIZE - 1;
     let mut head = vec![u32::MAX; HASH_SIZE];

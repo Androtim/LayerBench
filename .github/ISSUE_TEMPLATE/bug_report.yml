@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a bug, crash, false negative, or build failure in LayerBench
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: LayerBench Version / Commit
+      placeholder: "0.2.0"
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: OS, Toolchain & Hardware
+      placeholder: "Windows 11 / rustc 1.98.1 x86_64-pc-windows-gnu / RTX 4060 Ti"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact command flags (`--auto`, `--suite ...`, `--torture`, `--interactive`) and observed behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Output
+      description: Include logs, exit code, or `layerbench-report.json` snippet
+    validations:
+      required: true

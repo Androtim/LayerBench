@@ -350,7 +350,11 @@ pub fn aces_filmic(x: Vec3) -> Vec3 {
     let d = 0.59;
     let e = 0.14;
     let map = |v: f32| -> f32 {
-        let v = v.max(0.0);
+        if v.is_nan() {
+            return 0.0;
+        }
+        // Clamp before quadratic polynomial so extreme HDR values never overflow to Inf/Inf = NaN.
+        let v = v.clamp(0.0, 1.0e6);
         ((v * (a * v + b)) / (v * (c * v + d) + e)).clamp(0.0, 1.0)
     };
     Vec3::new(map(x.x), map(x.y), map(x.z))

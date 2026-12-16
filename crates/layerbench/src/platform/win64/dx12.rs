@@ -24,13 +24,20 @@ pub const DXGI_SCALING_STRETCH: u32 = 0;
 pub const DXGI_ALPHA_MODE_IGNORE: u32 = 3;
 
 pub const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+pub const D3D_FEATURE_LEVEL_11_1: u32 = 0xb100;
 pub const D3D_FEATURE_LEVEL_12_0: u32 = 0xc000;
+pub const D3D_FEATURE_LEVEL_12_1: u32 = 0xc100;
 pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
 
 pub const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
+pub const D3D12_COMMAND_LIST_TYPE_COMPUTE: u32 = 2;
+pub const D3D12_COMMAND_LIST_TYPE_COPY: u32 = 3;
 pub const D3D12_HEAP_TYPE_DEFAULT: u32 = 1;
 pub const D3D12_HEAP_TYPE_UPLOAD: u32 = 2;
 pub const D3D12_HEAP_TYPE_READBACK: u32 = 3;
+pub const D3D12_HEAP_FLAG_NONE: u32 = 0;
+pub const D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS: u32 = 0xc0;
+pub const D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES: u32 = 0x44;
 
 pub const D3D12_RESOURCE_DIMENSION_BUFFER: u32 = 1;
 pub const D3D12_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
@@ -39,18 +46,26 @@ pub const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: u32 = 1;
 pub const D3D12_RESOURCE_FLAG_NONE: u32 = 0;
 pub const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: u32 = 0x1;
 pub const D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
+pub const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
 pub const D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT: u64 = 4096;
 
 pub const D3D12_RESOURCE_STATE_COMMON: u32 = 0;
 pub const D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
 pub const D3D12_RESOURCE_STATE_INDEX_BUFFER: u32 = 0x2;
 pub const D3D12_RESOURCE_STATE_RENDER_TARGET: u32 = 0x4;
+pub const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
 pub const D3D12_RESOURCE_STATE_DEPTH_WRITE: u32 = 0x10;
 pub const D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+pub const D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT: u32 = 0x200;
 pub const D3D12_RESOURCE_STATE_COPY_DEST: u32 = 0x400;
 pub const D3D12_RESOURCE_STATE_COPY_SOURCE: u32 = 0x800;
 pub const D3D12_RESOURCE_STATE_GENERIC_READ: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800;
 pub const D3D12_RESOURCE_STATE_PRESENT: u32 = 0;
+
+pub const D3D12_FEATURE_D3D12_OPTIONS: u32 = 0;
+pub const D3D12_FEATURE_FEATURE_LEVELS: u32 = 2;
+pub const D3D12_FEATURE_D3D12_OPTIONS1: u32 = 8;
+pub const D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: u32 = 1;
 
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: u32 = 0;
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_RTV: u32 = 2;
@@ -68,6 +83,7 @@ pub const D3D_ROOT_SIGNATURE_VERSION_1: u32 = 1;
 pub const D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: u32 = 0;
 pub const D3D12_ROOT_PARAMETER_TYPE_CBV: u32 = 2;
 pub const D3D12_DESCRIPTOR_RANGE_TYPE_SRV: u32 = 0;
+pub const D3D12_DESCRIPTOR_RANGE_TYPE_UAV: u32 = 1;
 pub const D3D12_SHADER_VISIBILITY_ALL: u32 = 0;
 pub const D3D12_SHADER_VISIBILITY_PIXEL: u32 = 5;
 
@@ -157,6 +173,18 @@ pub const IID_ID3D12PIPELINESTATE: GUID = GUID::from_u128(
     0x4c6f,
     [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
 );
+pub const IID_ID3D12HEAP: GUID = GUID::from_u128(
+    0x6b3b2502,
+    0x6e51,
+    0x45b3,
+    [0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3],
+);
+pub const IID_ID3D12COMMANDSIGNATURE: GUID = GUID::from_u128(
+    0xc36a797c,
+    0xec80,
+    0x4f0a,
+    [0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1],
+);
 
 /// RAII COM pointer wrapper that invokes `IUnknown::Release` (vtable slot 2) on `Drop`.
 pub struct ComPtr<T = c_void> {
@@ -205,6 +233,26 @@ impl<T> ComPtr<T> {
             Err(hr)
         } else {
             Ok(unsafe { ComPtr::from_raw(out) }.unwrap())
+        }
+    }
+    /// Invokes `IUnknown::AddRef` (vtable slot 1).
+    pub fn add_ref(&self) -> u32 {
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*self.vtbl().add(1));
+            f(self.ptr)
+        }
+    }
+
+    /// Invokes `IUnknown::Release` (vtable slot 2) directly without consuming `self`.
+    ///
+    /// # Safety
+    /// Caller must hold a balanced extra `AddRef` so `self` remains valid until dropped.
+    pub unsafe fn release_extra_ref(&self) -> u32 {
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*self.vtbl().add(2));
+            f(self.ptr)
         }
     }
 }
@@ -423,8 +471,23 @@ pub struct D3D12_RESOURCE_TRANSITION_BARRIER {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
+pub struct D3D12_RESOURCE_ALIASING_BARRIER {
+    pub pResourceBefore: *mut c_void,
+    pub pResourceAfter: *mut c_void,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct D3D12_RESOURCE_UAV_BARRIER {
+    pub pResource: *mut c_void,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub union D3D12_RESOURCE_BARRIER_UNION {
     pub Transition: D3D12_RESOURCE_TRANSITION_BARRIER,
+    pub Aliasing: D3D12_RESOURCE_ALIASING_BARRIER,
+    pub UAV: D3D12_RESOURCE_UAV_BARRIER,
     pub RawPad: [u64; 3],
 }
 
@@ -451,6 +514,155 @@ impl D3D12_RESOURCE_BARRIER {
             },
         }
     }
+
+    pub fn aliasing(before: *mut c_void, after: *mut c_void) -> Self {
+        Self {
+            Type: 1, // ALIASING
+            Flags: 0,
+            u: D3D12_RESOURCE_BARRIER_UNION {
+                Aliasing: D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: before,
+                    pResourceAfter: after,
+                },
+            },
+        }
+    }
+
+    pub fn uav(res: *mut c_void) -> Self {
+        Self {
+            Type: 2, // UAV
+            Flags: 0,
+            u: D3D12_RESOURCE_BARRIER_UNION {
+                UAV: D3D12_RESOURCE_UAV_BARRIER { pResource: res },
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_HEAP_DESC {
+    pub SizeInBytes: u64,
+    pub Properties: D3D12_HEAP_PROPERTIES,
+    pub Alignment: u64,
+    pub Flags: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS {
+    pub DoublePrecisionFloatShaderOps: BOOL,
+    pub OutputMergerLogicOp: BOOL,
+    pub MinPrecisionSupport: u32,
+    pub TiledResourcesTier: u32,
+    pub ResourceBindingTier: u32,
+    pub PSSpecifiedStencilRefSupported: BOOL,
+    pub TypedUAVLoadAdditionalFormats: BOOL,
+    pub ROVsSupported: BOOL,
+    pub ConservativeRasterizationTier: u32,
+    pub MaxGPUVirtualAddressBitsPerResource: u32,
+    pub StandardSwizzle64KBSupported: BOOL,
+    pub CrossNodeSharingTier: u32,
+    pub CrossAdapterRowMajorTextureSupported: BOOL,
+    pub VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation: BOOL,
+    pub ResourceHeapTier: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
+    pub WaveOps: BOOL,
+    pub WaveLaneCountMin: u32,
+    pub WaveLaneCountMax: u32,
+    pub TotalLaneCount: u32,
+    pub ExpandedComputeResourceStates: BOOL,
+    pub Int64ShaderOps: BOOL,
+}
+
+#[repr(C)]
+pub struct D3D12_FEATURE_DATA_FEATURE_LEVELS {
+    pub NumFeatureLevels: u32,
+    pub pFeatureLevelsRequested: *const u32,
+    pub MaxSupportedFeatureLevel: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_BUFFER_UAV {
+    pub FirstElement: u64,
+    pub NumElements: u32,
+    pub StructureByteStride: u32,
+    pub CounterOffsetInBytes: u64,
+    pub Flags: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub union D3D12_UAV_UNION {
+    pub Buffer: D3D12_BUFFER_UAV,
+    pub Pad: [u64; 4],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    pub Format: u32,
+    pub ViewDimension: u32,
+    pub u: D3D12_UAV_UNION,
+}
+
+impl D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    pub fn structured_buffer(num_elements: u32, stride_bytes: u32) -> Self {
+        Self {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: 1, // D3D12_UAV_DIMENSION_BUFFER
+            u: D3D12_UAV_UNION {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: num_elements,
+                    StructureByteStride: stride_bytes,
+                    CounterOffsetInBytes: 0,
+                    Flags: 0,
+                },
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct D3D12_COMPUTE_PIPELINE_STATE_DESC {
+    pub pRootSignature: *mut c_void,
+    pub CS: D3D12_SHADER_BYTECODE,
+    pub NodeMask: u32,
+    pub CachedPSO: D3D12_CACHED_PIPELINE_STATE,
+    pub Flags: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_INDIRECT_ARGUMENT_DESC {
+    pub Type: u32,
+    pub Pad: [u32; 3],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct D3D12_COMMAND_SIGNATURE_DESC {
+    pub ByteStride: u32,
+    pub NumArgumentDescs: u32,
+    pub pArgumentDescs: *const D3D12_INDIRECT_ARGUMENT_DESC,
+    pub NodeMask: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_DRAW_INDEXED_ARGUMENTS {
+    pub IndexCountPerInstance: u32,
+    pub InstanceCount: u32,
+    pub StartIndexLocation: u32,
+    pub BaseVertexLocation: i32,
+    pub StartInstanceLocation: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1078,6 +1290,47 @@ pub fn device_create_graphics_pso(
     }
 }
 
+pub fn device_create_compute_pso(
+    device: &ComPtr,
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+) -> Result<ComPtr, HRESULT> {
+    let mut out: *mut c_void = ptr::null_mut();
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(*device.vtbl().add(11)) };
+    let hr = unsafe { f(device.as_ptr(), desc, &IID_ID3D12PIPELINESTATE, &mut out) };
+    if hr < 0 {
+        Err(hr)
+    } else {
+        Ok(unsafe { ComPtr::from_raw(out) }.unwrap())
+    }
+}
+
+/// Invokes `ID3D12Device::CheckFeatureSupport` (vtable slot 13).
+///
+/// # Safety
+/// `data` must point to the matching `D3D12_FEATURE_DATA_*` struct.
+pub unsafe fn device_check_feature_support<T>(
+    device: &ComPtr,
+    feature: u32,
+    data: &mut T,
+) -> Result<(), HRESULT> {
+    let f: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HRESULT =
+        unsafe { std::mem::transmute(*device.vtbl().add(13)) };
+    let hr = unsafe {
+        f(
+            device.as_ptr(),
+            feature,
+            data as *mut T as *mut c_void,
+            std::mem::size_of::<T>() as u32,
+        )
+    };
+    if hr < 0 { Err(hr) } else { Ok(()) }
+}
+
 pub fn device_create_command_list(
     device: &ComPtr,
     list_type: u32,
@@ -1180,6 +1433,30 @@ pub fn device_create_srv(
     unsafe { f(device.as_ptr(), resource.as_ptr(), desc, dest) };
 }
 
+pub fn device_create_uav(
+    device: &ComPtr,
+    resource: &ComPtr,
+    desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) = unsafe { std::mem::transmute(*device.vtbl().add(19)) };
+    unsafe {
+        f(
+            device.as_ptr(),
+            resource.as_ptr(),
+            ptr::null_mut(),
+            desc,
+            dest,
+        )
+    };
+}
+
 pub fn device_create_rtv(device: &ComPtr, resource: &ComPtr, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let f: unsafe extern "system" fn(
         *mut c_void,
@@ -1252,6 +1529,97 @@ pub fn device_create_committed_resource(
             initial_state,
             cv_ptr,
             &IID_ID3D12RESOURCE,
+            &mut out,
+        )
+    };
+    if hr < 0 {
+        Err(hr)
+    } else {
+        Ok(unsafe { ComPtr::from_raw(out) }.unwrap())
+    }
+}
+
+pub fn device_create_heap(device: &ComPtr, desc: &D3D12_HEAP_DESC) -> Result<ComPtr, HRESULT> {
+    let mut out: *mut c_void = ptr::null_mut();
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_HEAP_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(*device.vtbl().add(28)) };
+    let hr = unsafe { f(device.as_ptr(), desc, &IID_ID3D12HEAP, &mut out) };
+    if hr < 0 {
+        Err(hr)
+    } else {
+        Ok(unsafe { ComPtr::from_raw(out) }.unwrap())
+    }
+}
+
+pub fn device_create_placed_resource(
+    device: &ComPtr,
+    heap: &ComPtr,
+    heap_offset: u64,
+    desc: &D3D12_RESOURCE_DESC,
+    initial_state: u32,
+    clear_value: Option<&D3D12_CLEAR_VALUE>,
+) -> Result<ComPtr, HRESULT> {
+    let mut out: *mut c_void = ptr::null_mut();
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *const D3D12_RESOURCE_DESC,
+        u32,
+        *const D3D12_CLEAR_VALUE,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(*device.vtbl().add(29)) };
+    let cv_ptr = clear_value.map_or(ptr::null(), |c| c as *const _);
+    let hr = unsafe {
+        f(
+            device.as_ptr(),
+            heap.as_ptr(),
+            heap_offset,
+            desc,
+            initial_state,
+            cv_ptr,
+            &IID_ID3D12RESOURCE,
+            &mut out,
+        )
+    };
+    if hr < 0 {
+        Err(hr)
+    } else {
+        Ok(unsafe { ComPtr::from_raw(out) }.unwrap())
+    }
+}
+
+pub fn device_get_device_removed_reason(device: &ComPtr) -> HRESULT {
+    let f: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+        unsafe { std::mem::transmute(*device.vtbl().add(37)) };
+    unsafe { f(device.as_ptr()) }
+}
+
+pub fn device_create_command_signature(
+    device: &ComPtr,
+    desc: &D3D12_COMMAND_SIGNATURE_DESC,
+    root_sig: Option<&ComPtr>,
+) -> Result<ComPtr, HRESULT> {
+    let mut out: *mut c_void = ptr::null_mut();
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_COMMAND_SIGNATURE_DESC,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(*device.vtbl().add(41)) };
+    let rs_ptr = root_sig.map_or(ptr::null_mut(), ComPtr::as_ptr);
+    let hr = unsafe {
+        f(
+            device.as_ptr(),
+            desc,
+            rs_ptr,
+            &IID_ID3D12COMMANDSIGNATURE,
             &mut out,
         )
     };
@@ -1393,6 +1761,13 @@ pub fn queue_signal(queue: &ComPtr, fence: &ComPtr, value: u64) -> Result<(), HR
     if hr < 0 { Err(hr) } else { Ok(()) }
 }
 
+pub fn queue_wait(queue: &ComPtr, fence: &ComPtr, value: u64) -> Result<(), HRESULT> {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> HRESULT =
+        unsafe { std::mem::transmute(*queue.vtbl().add(15)) };
+    let hr = unsafe { f(queue.as_ptr(), fence.as_ptr(), value) };
+    if hr < 0 { Err(hr) } else { Ok(()) }
+}
+
 pub fn fence_completed_value(fence: &ComPtr) -> u64 {
     let f: unsafe extern "system" fn(*mut c_void) -> u64 =
         unsafe { std::mem::transmute(*fence.vtbl().add(8)) };
@@ -1471,6 +1846,12 @@ pub fn cmd_draw_indexed_instanced(
     };
 }
 
+pub fn cmd_dispatch(cmd: &ComPtr, x: u32, y: u32, z: u32) {
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32) =
+        unsafe { std::mem::transmute(*cmd.vtbl().add(14)) };
+    unsafe { f(cmd.as_ptr(), x, y, z) };
+}
+
 pub fn cmd_copy_buffer_region(
     cmd: &ComPtr,
     dst: &ComPtr,
@@ -1510,6 +1891,12 @@ pub fn cmd_copy_texture_region(
     unsafe { f(cmd.as_ptr(), dst, 0, 0, 0, src, ptr::null()) };
 }
 
+pub fn cmd_copy_resource(cmd: &ComPtr, dst: &ComPtr, src: &ComPtr) {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+        unsafe { std::mem::transmute(*cmd.vtbl().add(17)) };
+    unsafe { f(cmd.as_ptr(), dst.as_ptr(), src.as_ptr()) };
+}
+
 pub fn cmd_ia_set_topology(cmd: &ComPtr, topology: u32) {
     let f: unsafe extern "system" fn(*mut c_void, u32) =
         unsafe { std::mem::transmute(*cmd.vtbl().add(20)) };
@@ -1546,10 +1933,26 @@ pub fn cmd_set_descriptor_heaps(cmd: &ComPtr, heaps: &[*mut c_void]) {
     unsafe { f(cmd.as_ptr(), heaps.len() as u32, heaps.as_ptr()) };
 }
 
+pub fn cmd_set_compute_root_signature(cmd: &ComPtr, root_sig: &ComPtr) {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+        unsafe { std::mem::transmute(*cmd.vtbl().add(29)) };
+    unsafe { f(cmd.as_ptr(), root_sig.as_ptr()) };
+}
+
 pub fn cmd_set_graphics_root_signature(cmd: &ComPtr, root_sig: &ComPtr) {
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
         unsafe { std::mem::transmute(*cmd.vtbl().add(30)) };
     unsafe { f(cmd.as_ptr(), root_sig.as_ptr()) };
+}
+
+pub fn cmd_set_compute_root_descriptor_table(
+    cmd: &ComPtr,
+    slot: u32,
+    gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+) {
+    let f: unsafe extern "system" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE) =
+        unsafe { std::mem::transmute(*cmd.vtbl().add(31)) };
+    unsafe { f(cmd.as_ptr(), slot, gpu_handle) };
 }
 
 pub fn cmd_set_graphics_root_descriptor_table(
@@ -1560,6 +1963,12 @@ pub fn cmd_set_graphics_root_descriptor_table(
     let f: unsafe extern "system" fn(*mut c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE) =
         unsafe { std::mem::transmute(*cmd.vtbl().add(32)) };
     unsafe { f(cmd.as_ptr(), slot, gpu_handle) };
+}
+
+pub fn cmd_set_compute_root_cbv(cmd: &ComPtr, slot: u32, gpu_va: u64) {
+    let f: unsafe extern "system" fn(*mut c_void, u32, u64) =
+        unsafe { std::mem::transmute(*cmd.vtbl().add(37)) };
+    unsafe { f(cmd.as_ptr(), slot, gpu_va) };
 }
 
 pub fn cmd_set_graphics_root_cbv(cmd: &ComPtr, slot: u32, gpu_va: u64) {
@@ -1632,6 +2041,38 @@ pub fn cmd_clear_rtv(cmd: &ComPtr, rtv: D3D12_CPU_DESCRIPTOR_HANDLE, color: &[f3
         *const RECT,
     ) = unsafe { std::mem::transmute(*cmd.vtbl().add(48)) };
     unsafe { f(cmd.as_ptr(), rtv, color, 0, ptr::null()) };
+}
+
+pub fn cmd_execute_indirect(
+    cmd: &ComPtr,
+    cmd_sig: &ComPtr,
+    max_command_count: u32,
+    arg_buf: &ComPtr,
+    arg_offset: u64,
+    count_buf: Option<&ComPtr>,
+    count_offset: u64,
+) {
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *mut c_void,
+        u64,
+        *mut c_void,
+        u64,
+    ) = unsafe { std::mem::transmute(*cmd.vtbl().add(59)) };
+    let cnt_ptr = count_buf.map_or(ptr::null_mut(), ComPtr::as_ptr);
+    unsafe {
+        f(
+            cmd.as_ptr(),
+            cmd_sig.as_ptr(),
+            max_command_count,
+            arg_buf.as_ptr(),
+            arg_offset,
+            cnt_ptr,
+            count_offset,
+        )
+    };
 }
 
 pub fn blob_as_bytes(blob: &ComPtr) -> &[u8] {

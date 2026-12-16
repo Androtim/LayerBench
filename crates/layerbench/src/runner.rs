@@ -2,7 +2,7 @@
 
 use crate::json::JsonValue;
 use crate::pak::write_deterministic_pak;
-use crate::platform::{self, GauntletOutput};
+use crate::platform::{self, GauntletOutput, RunOptions, validate_suite_filter};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,6 +18,8 @@ pub enum CliMode {
         out_json: PathBuf,
         screenshot: PathBuf,
         pak_path: PathBuf,
+        suite_filter: Option<String>,
+        torture: bool,
     },
     Interactive {
         pak_path: PathBuf,
@@ -58,6 +60,8 @@ where
     let mut want_auto = false;
     let mut want_interactive = false;
     let mut want_gen_pak = false;
+    let mut torture = false;
+    let mut suite_filter: Option<String> = None;
     let mut out_json = PathBuf::from("reports").join("layerbench-report.json");
     let mut screenshot = PathBuf::from("reports").join("layerbench_frame.png");
     let mut pak_path = None;
@@ -70,6 +74,19 @@ where
             "--auto" => want_auto = true,
             "--interactive" => want_interactive = true,
             "--generate-pak" => want_gen_pak = true,
+            "--torture" => {
+                torture = true;
+                want_auto = true;
+            }
+            "--suite" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err("--suite requires a suite ID or substring filter".to_string());
+                }
+                validate_suite_filter(&raw[i])?;
+                suite_filter = Some(raw[i].clone());
+                want_auto = true;
+            }
             "--out" => {
                 i += 1;
                 if i >= raw.len() {
@@ -101,7 +118,10 @@ where
     let resolved_pak = pak_path.unwrap_or_else(default_pak_path);
     let selected = u8::from(want_auto) + u8::from(want_interactive) + u8::from(want_gen_pak);
     if selected > 1 {
-        return Err("Specify only one of --auto, --interactive, or --generate-pak".to_string());
+        return Err(
+            "Specify only one of --auto/--suite/--torture, --interactive, or --generate-pak"
+                .to_string(),
+        );
     }
     if want_interactive {
         Ok(CliMode::Interactive {
@@ -116,6 +136,8 @@ where
             out_json,
             screenshot,
             pak_path: resolved_pak,
+            suite_filter,
+            torture,
         })
     } else {
         Ok(CliMode::Help)
@@ -124,16 +146,21 @@ where
 
 pub fn print_help() {
     println!(
-        "LayerBench v{LAYERBENCH_VERSION} - Standalone 64-bit 3D Conformance & Stress Workload"
+        "LayerBench v{LAYERBENCH_VERSION} - Standalone 64-bit 3D Conformance & Edge-Case Torture Workload"
     );
     println!();
     println!("USAGE:");
     println!(
-        "  LayerBench.exe --auto [--out <report.json>] [--screenshot <frame.png>] [--pak <scene.pak>]"
+        "  LayerBench.exe --auto [--suite <filter>] [--torture] [--out <report.json>] [--screenshot <frame.png>] [--pak <scene.pak>]"
     );
     println!("  LayerBench.exe --interactive [--pak <scene.pak>]");
     println!("  LayerBench.exe --generate-pak [--pak <scene.pak>]");
     println!("  LayerBench.exe --help | --version");
+    println!();
+    println!("SUITES (--suite filter matches ID substring or comma-separated list):");
+    for id in platform::ALL_SUITE_IDS {
+        println!("  - {id}");
+    }
 }
 
 pub fn execute_cli(mode: CliMode) -> i32 {
@@ -170,20 +197,52 @@ pub fn execute_cli(mode: CliMode) -> i32 {
             out_json,
             screenshot,
             pak_path,
-        } => run_auto(&out_json, &screenshot, &pak_path),
+            suite_filter,
+            torture,
+        } => {
+            let opts = RunOptions {
+                suite_filter,
+                torture,
+            };
+            run_auto(&out_json, &screenshot, &pak_path, &opts)
+        }
     }
 }
 
-fn run_auto(out_json: &Path, screenshot: &Path, pak_path: &Path) -> i32 {
-    let output = platform::run_all_suites(pak_path, screenshot);
-    let passed_count = output.suites.iter().filter(|s| s.passed).count();
-    let total_count = output.suites.len();
-    let all_passed = passed_count == total_count;
+fn run_auto(out_json: &Path, screenshot: &Path, pak_path: &Path, opts: &RunOptions) -> i32 {
+    let output = platform::run_all_suites(pak_path, screenshot, opts);
+    let passed_suites = output.suites.iter().filter(|s| s.passed).count();
+    let total_suites = output.suites.len();
+    let passed_checks: usize = output
+        .suites
+        .iter()
+        .map(|s| s.checks.iter().filter(|c| c.passed).count())
+        .sum();
+    let total_checks: usize = output.suites.iter().map(|s| s.checks.len()).sum();
+    let all_passed = passed_suites == total_suites && passed_checks == total_checks;
     let total_ms: f64 = output.suites.iter().map(|s| s.duration_ms).sum();
 
-    print_console_summary(&output, passed_count, total_count, total_ms, out_json);
+    print_console_summary(
+        &output,
+        passed_suites,
+        total_suites,
+        passed_checks,
+        total_checks,
+        total_ms,
+        out_json,
+        opts,
+    );
 
-    let report_json = build_report_json(&output, passed_count, total_count, all_passed, total_ms);
+    let report_json = build_report_json(
+        &output,
+        passed_suites,
+        total_suites,
+        passed_checks,
+        total_checks,
+        all_passed,
+        total_ms,
+        opts,
+    );
     if let Some(parent) = out_json.parent()
         && !parent.as_os_str().is_empty()
         && let Err(e) = fs::create_dir_all(parent)
@@ -199,18 +258,23 @@ fn run_auto(out_json: &Path, screenshot: &Path, pak_path: &Path) -> i32 {
     if all_passed { 0 } else { 1 }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_console_summary(
     out: &GauntletOutput,
-    passed_count: usize,
-    total_count: usize,
+    passed_suites: usize,
+    total_suites: usize,
+    passed_checks: usize,
+    total_checks: usize,
     total_ms: f64,
     out_json: &Path,
+    opts: &RunOptions,
 ) {
+    let mode_tag = if opts.torture { "TORTURE" } else { "AUTO" };
     println!(
-        "=========================================================================================="
+        "===================================================================================================="
     );
     println!(
-        " LayerBench v{LAYERBENCH_VERSION} | {}/{} | {} logical cores | GPU: {} | VRAM: {:.0}/{:.0} MiB",
+        " LayerBench v{LAYERBENCH_VERSION} [{mode_tag}] | {}/{} | {} cores | GPU: {} | VRAM: {:.0}/{:.0} MiB",
         out.host.os,
         out.host.arch,
         out.host.logical_cores,
@@ -219,27 +283,43 @@ fn print_console_summary(
         out.host.vram_budget_mb
     );
     println!(
-        "=========================================================================================="
+        "===================================================================================================="
     );
     println!(
-        " {:<24} | {:<6} | {:>9} | Details",
-        "Suite ID", "Status", "Time (ms)"
+        " {:<30} | {:<6} | {:<7} | {:>9} | Details",
+        "Suite ID", "Status", "Checks", "Time (ms)"
     );
     println!(
-        "--------------------------+--------+-----------+------------------------------------------"
+        "--------------------------------+--------+---------+-----------+------------------------------------"
     );
     for s in &out.suites {
         let status = if s.passed { "PASS" } else { "FAIL" };
+        let c_pass = s.checks.iter().filter(|c| c.passed).count();
+        let c_tot = s.checks.len();
+        let c_str = format!("{c_pass}/{c_tot}");
         println!(
-            " {:<24} | {:<6} | {:>9.2} | {}",
-            s.id, status, s.duration_ms, s.summary
+            " {:<30} | {:<6} | {:<7} | {:>9.2} | {}",
+            s.id, status, c_str, s.duration_ms, s.summary
         );
     }
     println!(
-        "=========================================================================================="
+        "----------------------------------------------------------------------------------------------------"
+    );
+    for s in &out.suites {
+        println!(" [{}]", s.id);
+        for c in &s.checks {
+            let tag = if c.passed { "PASS" } else { "FAIL" };
+            println!(
+                "   [{tag}] {:<36} ({:>7.2} ms) - {}",
+                c.id, c.duration_ms, c.metric
+            );
+        }
+    }
+    println!(
+        "===================================================================================================="
     );
     println!(
-        " RESULT: {passed_count}/{total_count} PASS | Total: {total_ms:.2} ms | Report: {}",
+        " RESULT: {passed_suites}/{total_suites} Suites PASS | {passed_checks}/{total_checks} Checks PASS | Total: {total_ms:.2} ms | Report: {}",
         out_json.display()
     );
     if !out.screenshot.path.is_empty() {
@@ -253,24 +333,38 @@ fn print_console_summary(
         );
     }
     println!(
-        "=========================================================================================="
+        "===================================================================================================="
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_report_json(
     out: &GauntletOutput,
-    passed_count: usize,
-    total_count: usize,
+    passed_suites: usize,
+    total_suites: usize,
+    passed_checks: usize,
+    total_checks: usize,
     all_passed: bool,
     total_ms: f64,
+    opts: &RunOptions,
 ) -> JsonValue {
     let mut root = JsonValue::object();
-    root.push_field("schema_version", JsonValue::from(1u32));
+    root.push_field("schema_version", JsonValue::from(2u32));
     root.push_field("layerbench_version", JsonValue::from(LAYERBENCH_VERSION));
     root.push_field("timestamp_utc", JsonValue::from(utc_timestamp_now()));
+    root.push_field("torture_mode", JsonValue::from(opts.torture));
+    root.push_field(
+        "suite_filter",
+        match &opts.suite_filter {
+            Some(f) => JsonValue::from(f.clone()),
+            None => JsonValue::Null,
+        },
+    );
     root.push_field("overall_pass", JsonValue::from(all_passed));
-    root.push_field("passed_suites", JsonValue::from(passed_count));
-    root.push_field("total_suites", JsonValue::from(total_count));
+    root.push_field("passed_suites", JsonValue::from(passed_suites));
+    root.push_field("total_suites", JsonValue::from(total_suites));
+    root.push_field("passed_checks", JsonValue::from(passed_checks));
+    root.push_field("total_checks", JsonValue::from(total_checks));
     root.push_field("total_duration_ms", JsonValue::from(total_ms));
 
     let mut host = JsonValue::object();
@@ -300,6 +394,7 @@ fn build_report_json(
     let mut arr = Vec::with_capacity(out.suites.len());
     for s in &out.suites {
         let mut obj = JsonValue::object();
+        let s_passed_checks = s.checks.iter().filter(|c| c.passed).count();
         obj.push_field("id", JsonValue::from(s.id));
         obj.push_field("name", JsonValue::from(s.name));
         obj.push_field(
@@ -308,7 +403,21 @@ fn build_report_json(
         );
         obj.push_field("passed", JsonValue::from(s.passed));
         obj.push_field("duration_ms", JsonValue::from(s.duration_ms));
+        obj.push_field("passed_checks", JsonValue::from(s_passed_checks));
+        obj.push_field("total_checks", JsonValue::from(s.checks.len()));
         obj.push_field("summary", JsonValue::from(s.summary.clone()));
+
+        let mut check_arr = Vec::with_capacity(s.checks.len());
+        for c in &s.checks {
+            let mut cobj = JsonValue::object();
+            cobj.push_field("id", JsonValue::from(c.id));
+            cobj.push_field("name", JsonValue::from(c.name));
+            cobj.push_field("passed", JsonValue::from(c.passed));
+            cobj.push_field("duration_ms", JsonValue::from(c.duration_ms));
+            cobj.push_field("metric", JsonValue::from(c.metric.clone()));
+            check_arr.push(cobj);
+        }
+        obj.push_field("checks", JsonValue::Array(check_arr));
         obj.push_field("details", s.details.clone());
         arr.push(obj);
     }
@@ -351,10 +460,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_auto_and_interactive_flags() {
+    fn cli_parses_auto_suite_torture_and_interactive_flags() {
         let m1 = parse_args([
             "LayerBench.exe",
             "--auto",
+            "--suite",
+            "01,06",
+            "--torture",
             "--out",
             "r.json",
             "--screenshot",
@@ -367,8 +479,20 @@ mod tests {
                 out_json: PathBuf::from("r.json"),
                 screenshot: PathBuf::from("f.png"),
                 pak_path: default_pak_path(),
+                suite_filter: Some("01,06".to_string()),
+                torture: true,
             }
         );
+        let m_suite_only = parse_args(["LayerBench.exe", "--suite", "audio"]).unwrap();
+        assert!(matches!(
+            m_suite_only,
+            CliMode::Auto {
+                suite_filter: Some(_),
+                torture: false,
+                ..
+            }
+        ));
+        assert!(parse_args(["LayerBench.exe", "--suite", "does_not_exist"]).is_err());
         let m2 = parse_args(["LayerBench.exe", "--interactive"]).unwrap();
         assert!(matches!(m2, CliMode::Interactive { .. }));
         assert!(parse_args(["LayerBench.exe", "--auto", "--interactive"]).is_err());

@@ -11,7 +11,7 @@ env:
 
 jobs:
   check-linux:
-    name: Linux Portable Check & Tests
+    name: Linux Portable Check, Tests & Package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +24,23 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Repository policy check
+        run: cargo run --package xtask -- policy
+      - name: Package Linux release archive
+        run: cargo run --package xtask -- package
+      - name: Verify Linux archive & SHA-256
+        run: |
+          ls -la dist/
+          tar -tzvf dist/LayerBench-v*-linux-x86_64.tar.gz
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Upload Linux build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: layerbench-linux-x86_64
+          path: |
+            dist/LayerBench-v*-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt
 
   check-windows:
     name: Windows Build, Tests & Package
@@ -39,11 +56,33 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
-      - name: Package release archive
+      - name: Repository policy check
+        run: cargo run --package xtask -- policy
+      - name: Package Windows release archive
         run: cargo run --package xtask -- package
-      - name: Verify package outputs
+      - name: Verify Windows archive & SHA-256
         shell: pwsh
         run: |
-          if (-not (Test-Path dist\LayerBench-v*-windows-x86_64.zip)) { throw "Missing release zip" }
+          $zip = Get-ChildItem dist\LayerBench-v*-windows-x86_64.zip | Select-Object -First 1
+          if (-not $zip) { throw "Missing Windows release zip" }
           if (-not (Test-Path dist\SHA256SUMS.txt)) { throw "Missing SHA256SUMS.txt" }
+          $expected = (Get-Content dist\SHA256SUMS.txt | Select-Object -First 1).Split()[0].ToLowerInvariant()
+          $actual = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "SHA-256 mismatch: expected $expected, got $actual" }
           Get-Content dist\SHA256SUMS.txt
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: layerbench-windows-x86_64
+          path: |
+            dist/LayerBench-v*-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+
+  cargo-deny:
+    name: Dependency & License Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check

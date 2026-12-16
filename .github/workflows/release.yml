@@ -12,29 +12,79 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release-windows:
-    name: Build & Publish Windows Release
+  build-windows:
+    name: Build Windows x86_64 Archive
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Verify fmt, clippy, tests
+      - name: Verify fmt, clippy, tests & policy
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
-      - name: Package release bundle
+          cargo run --package xtask -- policy
+      - name: Package Windows release bundle
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           $ver = $tag.TrimStart('v')
           cargo run --package xtask -- package --version $ver
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/LayerBench-v*-windows-x86_64.zip
+
+  build-linux:
+    name: Build Linux x86_64 Archive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify fmt, clippy, tests & policy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo run --package xtask -- policy
+      - name: Package Linux release bundle
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          cargo run --package xtask -- package --version "$ver"
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/LayerBench-v*-linux-x86_64.tar.gz
+
+  publish-release:
+    name: Publish Dual-OS GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          test -f "dist/LayerBench-v${ver}-windows-x86_64.zip"
+          test -f "dist/LayerBench-v${ver}-linux-x86_64.tar.gz"
+          (cd dist && sha256sum "LayerBench-v${ver}-windows-x86_64.zip" "LayerBench-v${ver}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/LayerBench-*.zip
+            dist/LayerBench-v*-windows-x86_64.zip
+            dist/LayerBench-v*-linux-x86_64.tar.gz
             dist/SHA256SUMS.txt
           generate_release_notes: true

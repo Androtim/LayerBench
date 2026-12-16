@@ -1,4 +1,5 @@
-//! Suite 07: 48 kHz 4-voice 3D spatialized audio engine + headless-safe WASAPI shared-mode probe.
+//! Suite 07: 48 kHz 3D spatial audio edge-case torture (azimuth panning, Doppler, Schroeder reverb,
+//! 32-voice saturation, click-free spawn/kill, 10k ring wrap, 4-voice mix, 0 underruns) + WASAPI probe.
 
 use super::dx12::ComPtr;
 use super::ffi::{
@@ -6,10 +7,14 @@ use super::ffi::{
     CoUninitialize, GUID, HRESULT, QpcClock, RPC_E_CHANGED_MODE, WAVEFORMATEX,
     WAVEFORMATEXTENSIBLE,
 };
-use crate::audio::run_spatial_audio_engine;
+use crate::audio::{
+    measure_azimuth_panning_separation_db, measure_reverb_tail_decay,
+    run_32_voice_saturation_torture, run_spatial_audio_engine, verify_doppler_monotonicity,
+    verify_ring_buffer_wrap_cycles, verify_voice_spawn_kill_click_free,
+};
 use crate::json::JsonValue;
 use crate::pak::AssetPack;
-use crate::platform::SuiteResult;
+use crate::platform::{CheckRecorder, SuiteResult};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -41,7 +46,6 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(
 struct ComInitGuard {
     uninit: bool,
 }
-
 impl Drop for ComInitGuard {
     fn drop(&mut self) {
         if self.uninit {
@@ -52,11 +56,15 @@ impl Drop for ComInitGuard {
     }
 }
 
-pub fn run_suite(pak: Option<&AssetPack>) -> SuiteResult {
+pub fn run_suite(pak: Option<&AssetPack>, torture: bool) -> SuiteResult {
     let clock = QpcClock::new();
     let t0 = clock.now_ticks();
 
     let Some(pak) = pak else {
+        let mut rec = CheckRecorder::with_capacity(1);
+        rec.record("pak_load", "Load Procedural Audio Stems", || {
+            Err("PAK missing".to_string())
+        });
         let mut d = JsonValue::object();
         d.push_field("error", JsonValue::from("PAK missing"));
         return SuiteResult {
@@ -65,44 +73,153 @@ pub fn run_suite(pak: Option<&AssetPack>) -> SuiteResult {
             passed: false,
             duration_ms: clock.elapsed_ms(t0, clock.now_ticks()),
             summary: "PAK unavailable".to_string(),
+            checks: rec.checks,
             details: d,
         };
     };
 
-    let mut errors = Vec::new();
-    let metrics = match run_spatial_audio_engine(pak, 150) {
-        Ok(m) => {
-            if m.nan_or_inf_count != 0 {
-                errors.push(format!(
-                    "Detected {} NaN/Inf audio samples",
-                    m.nan_or_inf_count
+    let mut rec = CheckRecorder::with_capacity(9);
+
+    // 1. 48 kHz azimuth panning (> 12 dB separation)
+    rec.record(
+        "audio_azimuth_panning",
+        "Azimuth Panning Separation (> 12 dB)",
+        || {
+            let sep = measure_azimuth_panning_separation_db()?;
+            Ok(format!("{sep:.2} dB L/R isolation"))
+        },
+    );
+
+    // 2. Doppler pitch-shift monotonicity
+    rec.record(
+        "audio_doppler_monotonic",
+        "Doppler Pitch-Shift Monotonicity",
+        || {
+            let (min_r, max_r) = verify_doppler_monotonicity()?;
+            Ok(format!("strictly monotonic [{min_r:.4}..{max_r:.4}]"))
+        },
+    );
+
+    // 3. Schroeder reverb tail decay
+    rec.record(
+        "audio_reverb_decay",
+        "Schroeder Reverb Tail Decay (500 ms)",
+        || {
+            let (early, late) = measure_reverb_tail_decay()?;
+            Ok(format!("RMS decay {early:.4} -> {late:.5}, 0 denormals"))
+        },
+    );
+
+    // 4. 32-voice simultaneous saturation torture
+    let sat_voices = if torture { 64usize } else { 32usize };
+    rec.record(
+        "audio_32voice_saturation",
+        "32-Voice Saturation Soft-Limiter Torture",
+        || {
+            let quanta = if torture { 150usize } else { 80usize };
+            let s = run_32_voice_saturation_torture(pak, sat_voices, quanta)?;
+            Ok(format!(
+                "{sat_voices} voices: pre={:.2} -> post={:.4} <= 1.0, 0 NaN/wrap",
+                s.pre_limiter_peak, s.post_limiter_peak
+            ))
+        },
+    );
+
+    // 5. Rapid voice spawn/kill click-free envelope check
+    rec.record(
+        "audio_spawn_kill_envelope",
+        "Rapid Voice Spawn/Kill Click-Free Envelopes",
+        || {
+            let cycles = if torture { 256usize } else { 64usize };
+            let max_step = verify_voice_spawn_kill_click_free(pak, cycles)?;
+            Ok(format!("{cycles} spawn/kill ramps, max_step={max_step:.4}"))
+        },
+    );
+
+    // 6. Ring-buffer wraparound integrity (10,000+ cycles)
+    rec.record(
+        "audio_ring_wrap_10k",
+        "Ring-Buffer 10,000 Wraparound Integrity",
+        || {
+            let cycles = if torture { 25_000usize } else { 10_000usize };
+            let samples = verify_ring_buffer_wrap_cycles(cycles)?;
+            Ok(format!("{cycles} wraps ({samples} samples bit-exact)"))
+        },
+    );
+
+    // 7. Standard 48 kHz 2ch 4-voice spatial mix
+    let mut metrics_opt = None;
+    let mut mix_wall_ms = 0.0f64;
+    let quanta = if torture { 300usize } else { 150usize };
+    rec.record(
+        "audio_4voice_spatial_mix",
+        "48 kHz 2ch 4-Voice Spatial Mix",
+        || {
+            let s0 = clock.now_ticks();
+            let m = run_spatial_audio_engine(pak, quanta)?;
+            mix_wall_ms = clock.elapsed_ms(s0, clock.now_ticks());
+            if m.nan_or_inf_count != 0 || m.peak_amplitude > 1.0 || m.peak_amplitude < 0.01 {
+                return Err(format!(
+                    "Spatial mix out of bounds: peak={}, nan={}",
+                    m.peak_amplitude, m.nan_or_inf_count
                 ));
             }
-            if m.underruns != 0 {
-                errors.push(format!("Detected {} audio underruns", m.underruns));
-            }
-            if m.peak_amplitude > 1.0 || m.peak_amplitude < 0.01 {
-                errors.push(format!("Audio peak {} out of bounds", m.peak_amplitude));
-            }
-            Some(m)
-        }
-        Err(e) => {
-            errors.push(e);
-            None
-        }
-    };
+            let out = format!(
+                "{} frames peak={:.3}, L={:.3}/R={:.3}, doppler=[{:.3}..{:.3}]",
+                m.frames_rendered,
+                m.peak_amplitude,
+                m.rms_left,
+                m.rms_right,
+                m.doppler_ratio_min,
+                m.doppler_ratio_max
+            );
+            metrics_opt = Some(m);
+            Ok(out)
+        },
+    );
 
-    // Live WASAPI shared-mode capability probe (headless-safe)
-    let wasapi = probe_wasapi();
-    if let Err(ref e) = wasapi.probe_error {
-        errors.push(e.clone());
-    }
+    // 8. Live WASAPI shared-mode 48000 Hz endpoint verification
+    let mut wasapi_res = WasapiProbeResult::default();
+    rec.record(
+        "wasapi_shared_48k_endpoint",
+        "Live WASAPI Shared-Mode 48000 Hz Endpoint",
+        || {
+            wasapi_res = probe_wasapi();
+            wasapi_res.probe_error.clone()?;
+            Ok(format!(
+                "{}, 48k_shared={}, period={:.2}ms",
+                wasapi_res.status, wasapi_res.shared_48k_supported, wasapi_res.default_period_ms
+            ))
+        },
+    );
+
+    // 9. Zero underruns & real-time budget verification
+    rec.record(
+        "audio_zero_underruns",
+        "0 Underruns & Real-Time Render Budget",
+        || {
+            let m = metrics_opt
+                .as_ref()
+                .ok_or_else(|| "Audio metrics unavailable".to_string())?;
+            let budget_ms = (m.quanta_processed as f64) * 10.0;
+            if m.underruns != 0 || mix_wall_ms >= budget_ms {
+                return Err(format!(
+                    "Audio underrun or budget exceeded: underruns={}, render={mix_wall_ms:.2}ms / {budget_ms:.0}ms",
+                    m.underruns
+                ));
+            }
+            Ok(format!(
+                "0 underruns, {mix_wall_ms:.2}ms for {budget_ms:.0}ms audio ({:.1}x realtime)",
+                budget_ms / mix_wall_ms.max(0.01)
+            ))
+        },
+    );
 
     let elapsed_ms = clock.elapsed_ms(t0, clock.now_ticks());
-    let passed = errors.is_empty();
+    let passed = rec.all_passed();
 
     let mut details = JsonValue::object();
-    if let Some(ref m) = metrics {
+    if let Some(ref m) = metrics_opt {
         details.push_field("sample_rate", JsonValue::from(m.sample_rate));
         details.push_field("channels", JsonValue::from(m.channels));
         details.push_field("voices", JsonValue::from(m.voices));
@@ -115,34 +232,29 @@ pub fn run_suite(pak: Option<&AssetPack>) -> SuiteResult {
         details.push_field("doppler_min", JsonValue::from(m.doppler_ratio_min as f64));
         details.push_field("doppler_max", JsonValue::from(m.doppler_ratio_max as f64));
     }
-    details.push_field("wasapi_status", JsonValue::from(wasapi.status.clone()));
+    details.push_field("wasapi_status", JsonValue::from(wasapi_res.status.clone()));
     details.push_field(
         "wasapi_mix_rate_hz",
-        JsonValue::from(wasapi.mix_sample_rate),
+        JsonValue::from(wasapi_res.mix_sample_rate),
     );
     details.push_field(
         "wasapi_mix_channels",
-        JsonValue::from(wasapi.mix_channels as u32),
+        JsonValue::from(wasapi_res.mix_channels as u32),
     );
     details.push_field(
         "wasapi_48k_shared_supported",
-        JsonValue::from(wasapi.shared_48k_supported),
+        JsonValue::from(wasapi_res.shared_48k_supported),
     );
-    if !errors.is_empty() {
-        details.push_field("errors", JsonValue::from(errors.join("; ")));
-    }
 
     let summary = if passed {
-        if let Some(m) = metrics {
-            format!(
-                "48kHz {}ch 4-voice peak={:.3}, 0 NaN/underruns, WASAPI={}",
-                m.channels, m.peak_amplitude, wasapi.status
-            )
-        } else {
-            wasapi.status
-        }
+        format!(
+            "48kHz, {sat_voices}-voice sat + WASAPI ({}), {}/{} checks OK",
+            wasapi_res.status,
+            rec.passed_count(),
+            rec.checks.len()
+        )
     } else {
-        errors.join("; ")
+        rec.failure_summary()
     };
 
     SuiteResult {
@@ -151,6 +263,7 @@ pub fn run_suite(pak: Option<&AssetPack>) -> SuiteResult {
         passed,
         duration_ms: elapsed_ms,
         summary,
+        checks: rec.checks,
         details,
     }
 }
@@ -160,7 +273,21 @@ struct WasapiProbeResult {
     mix_sample_rate: u32,
     mix_channels: u16,
     shared_48k_supported: bool,
+    default_period_ms: f64,
     probe_error: Result<(), String>,
+}
+
+impl Default for WasapiProbeResult {
+    fn default() -> Self {
+        Self {
+            status: String::new(),
+            mix_sample_rate: 0,
+            mix_channels: 0,
+            shared_48k_supported: false,
+            default_period_ms: 0.0,
+            probe_error: Ok(()),
+        }
+    }
 }
 
 fn probe_wasapi() -> WasapiProbeResult {
@@ -172,10 +299,8 @@ fn probe_wasapi() -> WasapiProbeResult {
     if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
         return WasapiProbeResult {
             status: "coinit-failed".to_string(),
-            mix_sample_rate: 0,
-            mix_channels: 0,
-            shared_48k_supported: false,
             probe_error: Err(format!("CoInitializeEx failed: 0x{:08X}", hr_init as u32)),
+            ..Default::default()
         };
     }
 
@@ -192,10 +317,8 @@ fn probe_wasapi() -> WasapiProbeResult {
     if hr < 0 || enum_raw.is_null() {
         return WasapiProbeResult {
             status: format!("headless-no-enumerator (0x{:08X})", hr as u32),
-            mix_sample_rate: 0,
-            mix_channels: 0,
-            shared_48k_supported: false,
             probe_error: Ok(()),
+            ..Default::default()
         };
     }
     let enumerator = unsafe { ComPtr::<()>::from_raw(enum_raw) }.unwrap();
@@ -206,13 +329,10 @@ fn probe_wasapi() -> WasapiProbeResult {
         unsafe { std::mem::transmute(*enumerator.vtbl().add(4)) };
     let hr_ep = unsafe { get_default(enumerator.as_ptr(), 0, 0, &mut dev_raw) };
     if hr_ep < 0 || dev_raw.is_null() {
-        // 0x80070490 = ERROR_NOT_FOUND (normal on headless CI/servers)
         return WasapiProbeResult {
             status: "headless-no-endpoint".to_string(),
-            mix_sample_rate: 0,
-            mix_channels: 0,
-            shared_48k_supported: false,
             probe_error: Ok(()),
+            ..Default::default()
         };
     }
     let device = unsafe { ComPtr::<()>::from_raw(dev_raw) }.unwrap();
@@ -238,10 +358,8 @@ fn probe_wasapi() -> WasapiProbeResult {
     if hr_act < 0 || client_raw.is_null() {
         return WasapiProbeResult {
             status: format!("activate-unavailable (0x{:08X})", hr_act as u32),
-            mix_sample_rate: 0,
-            mix_channels: 0,
-            shared_48k_supported: false,
             probe_error: Ok(()),
+            ..Default::default()
         };
     }
     let client = unsafe { ComPtr::<()>::from_raw(client_raw) }.unwrap();
@@ -261,10 +379,17 @@ fn probe_wasapi() -> WasapiProbeResult {
         }
     }
 
+    // IAudioClient::GetDevicePeriod (slot 9)
+    let mut def_period = 0i64;
+    let mut min_period = 0i64;
+    let get_period: unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> HRESULT =
+        unsafe { std::mem::transmute(*client.vtbl().add(9)) };
+    let _ = unsafe { get_period(client.as_ptr(), &mut def_period, &mut min_period) };
+
     // IAudioClient::IsFormatSupported (slot 7) for 48 kHz stereo float
     let target = WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
-            wFormatTag: 0xFFFE, // WAVE_FORMAT_EXTENSIBLE
+            wFormatTag: 0xFFFE,
             nChannels: 2,
             nSamplesPerSec: 48_000,
             nAvgBytesPerSec: 48_000 * 8,
@@ -302,6 +427,7 @@ fn probe_wasapi() -> WasapiProbeResult {
         mix_sample_rate: mix_rate,
         mix_channels: mix_ch,
         shared_48k_supported: hr_sup == 0 || hr_sup == 1,
+        default_period_ms: (def_period as f64) / 10_000.0,
         probe_error: Ok(()),
     }
 }

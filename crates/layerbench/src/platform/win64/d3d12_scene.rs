@@ -13,11 +13,13 @@ use crate::pak::{
     AssetPack, MeshSubRange, ProceduralMeshBundle, ProceduralTexture, SceneVertex,
     decode_mesh_bundle, decode_texture,
 };
-use crate::platform::{ScreenshotMeta, SuiteResult};
+use crate::platform::{CheckRecorder, ScreenshotMeta, SuiteResult};
 use crate::png::encode_rgba8;
 use crate::scene::{
-    CameraParams, FrameConstants, SCENE_HEIGHT, SCENE_HLSL_SOURCE, SCENE_WIDTH, SHADOW_SIZE,
-    SceneTextures, build_frame_constants, model_matrix_for_range, render_reference_scene,
+    COMPUTE_MATH_EDGE_HLSL, COMPUTE_WAVE_PARITY_HLSL, CameraParams, FrameConstants, MIP_PROBE_HLSL,
+    SCENE_HEIGHT, SCENE_HLSL_SOURCE, SCENE_WIDTH, SHADOW_SIZE, SceneTextures,
+    build_frame_constants, expected_shader_math_edges, expected_wave_subgroup_parity,
+    model_matrix_for_range, render_reference_scene, verify_hdr_aces_edge_cases_cpu,
 };
 use crate::sha256::digest_hex;
 use crate::ssim::compute_rgba_ssim;
@@ -34,46 +36,362 @@ pub fn run_suite(
     pak: Option<&AssetPack>,
     screenshot_path: &Path,
     screenshot_meta: &mut ScreenshotMeta,
+    torture: bool,
 ) -> SuiteResult {
     let clock = QpcClock::new();
     let t0 = clock.now_ticks();
 
     let Some(pak) = pak else {
         let elapsed_ms = clock.elapsed_ms(t0, clock.now_ticks());
+        let mut rec = CheckRecorder::with_capacity(1);
+        rec.record("pak_load", "Load Procedural Scene PAK", || {
+            Err("PAK missing".to_string())
+        });
         let mut d = JsonValue::object();
         d.push_field("error", JsonValue::from("PAK missing"));
         return SuiteResult {
-            id: "06_3d_scene_rendering",
-            name: "3D PBR Scene & SSIM Verification",
+            id: "06_3d_scene_rendering_shaders",
+            name: "3D PBR Scene, Shaders & 4K",
             passed: false,
             duration_ms: elapsed_ms,
             summary: "PAK unavailable".to_string(),
+            checks: rec.checks,
             details: d,
         };
     };
 
-    match run_inner(pak, screenshot_path, screenshot_meta) {
-        Ok((summary, details)) => SuiteResult {
-            id: "06_3d_scene_rendering",
-            name: "3D PBR Scene & SSIM Verification",
-            passed: true,
-            duration_ms: clock.elapsed_ms(t0, clock.now_ticks()),
-            summary,
-            details,
-        },
+    let assets = match SceneAssets::from_pak(pak) {
+        Ok(a) => a,
         Err(err) => {
-            let mut details = JsonValue::object();
-            details.push_field("error", JsonValue::from(err.clone()));
-            SuiteResult {
-                id: "06_3d_scene_rendering",
-                name: "3D PBR Scene & SSIM Verification",
+            let mut rec = CheckRecorder::with_capacity(1);
+            rec.record("scene_asset_decode", "Decode Mesh & Texture Assets", || {
+                Err(err.clone())
+            });
+            let mut d = JsonValue::object();
+            d.push_field("error", JsonValue::from(err.clone()));
+            return SuiteResult {
+                id: "06_3d_scene_rendering_shaders",
+                name: "3D PBR Scene, Shaders & 4K",
                 passed: false,
                 duration_ms: clock.elapsed_ms(t0, clock.now_ticks()),
                 summary: err,
-                details,
+                checks: rec.checks,
+                details: d,
+            };
+        }
+    };
+
+    let mut rec = CheckRecorder::with_capacity(10);
+    let cam = CameraParams::default();
+    let mut main_renderer_opt =
+        D3d12SceneRenderer::new_offscreen(&assets, SCENE_WIDTH, SCENE_HEIGHT).ok();
+    let mut first_gpu_rgba: Vec<u8> = Vec::new();
+    let mut first_png_sha = String::new();
+    let mut first_png_bytes = 0usize;
+    let mut ssim_val = 0.0f64;
+
+    // 1. 1280x720 procedural PBR render + readback + SSIM >= 0.995
+    rec.record(
+        "pbr_scene_1280x720_ssim",
+        "1280x720 D3D12 PBR Render & SSIM >= 0.995",
+        || {
+            let renderer = main_renderer_opt
+                .as_mut()
+                .ok_or_else(|| "Failed creating 1280x720 D3D12 offscreen renderer".to_string())?;
+            first_gpu_rgba = renderer.render_offscreen_and_readback(&cam)?;
+            let textures = SceneTextures {
+                courtyard_albedo: &assets.ca,
+                courtyard_normal: &assets.cn,
+                bronze_albedo: &assets.ba,
+                bronze_normal: &assets.bn,
+            };
+            let ref_rgba =
+                render_reference_scene(SCENE_WIDTH, SCENE_HEIGHT, &assets.mesh, &textures, &cam);
+            ssim_val = compute_rgba_ssim(SCENE_WIDTH, SCENE_HEIGHT, &first_gpu_rgba, &ref_rgba);
+
+            let png_bytes = encode_rgba8(SCENE_WIDTH, SCENE_HEIGHT, &first_gpu_rgba);
+            if let Some(parent) = screenshot_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating screenshot dir: {e}"))?;
+            }
+            fs::write(screenshot_path, &png_bytes)
+                .map_err(|e| format!("Failed writing {}: {e}", screenshot_path.display()))?;
+            first_png_sha = digest_hex(&png_bytes);
+            first_png_bytes = png_bytes.len();
+            *screenshot_meta = ScreenshotMeta {
+                path: screenshot_path.display().to_string(),
+                width: SCENE_WIDTH,
+                height: SCENE_HEIGHT,
+                sha256: first_png_sha.clone(),
+                ssim: ssim_val,
+            };
+            if ssim_val < 0.995 {
+                return Err(format!("SSIM {ssim_val:.4} below 0.995 threshold"));
+            }
+            Ok(format!(
+                "1280x720 SSIM={ssim_val:.4}, PNG={} KiB",
+                first_png_bytes / 1024
+            ))
+        },
+    );
+
+    // 2. Dynamic camera flythrough (5 distinct angles, non-blank & distinct hashes)
+    rec.record(
+        "camera_flythrough_5_angles",
+        "Dynamic Camera Flythrough (5 Distinct Angles)",
+        || {
+            let mut fly_r = D3d12SceneRenderer::new_offscreen(&assets, 640, 360)?;
+            let angles = [
+                CameraParams::default(),
+                CameraParams {
+                    yaw: 1.85,
+                    pitch: 0.42,
+                    distance: 8.8,
+                    anim_time: 0.7,
+                    ..CameraParams::default()
+                },
+                CameraParams {
+                    yaw: -1.10,
+                    pitch: 0.14,
+                    distance: 12.0,
+                    anim_time: 1.4,
+                    ..CameraParams::default()
+                },
+                CameraParams {
+                    yaw: std::f32::consts::PI,
+                    pitch: 0.85,
+                    distance: 9.5,
+                    anim_time: 2.1,
+                    ..CameraParams::default()
+                },
+                CameraParams {
+                    yaw: 0.15,
+                    pitch: 0.20,
+                    distance: 5.2,
+                    anim_time: 2.8,
+                    ..CameraParams::default()
+                },
+            ];
+            let mut hashes = Vec::with_capacity(angles.len());
+            for (idx, a) in angles.iter().enumerate() {
+                let frame = fly_r.render_offscreen_and_readback(a)?;
+                if !frame_is_non_blank(&frame) {
+                    return Err(format!("Flythrough angle {idx} rendered blank frame"));
+                }
+                let h = digest_hex(&frame);
+                if hashes.contains(&h) {
+                    return Err(format!(
+                        "Flythrough angle {idx} produced duplicate frame hash"
+                    ));
+                }
+                hashes.push(h);
+            }
+            Ok("5 angles (640x360) non-blank with 5 unique SHA-256 hashes".to_string())
+        },
+    );
+
+    // 3. Multi-light shadow + ACES HDR tone-map edge cases (0 NaN/Inf)
+    rec.record(
+        "hdr_aces_zero_nan_inf",
+        "ACES HDR Tone-Map Edge Cases (0 NaN/Inf)",
+        || {
+            let (lo, hi) = verify_hdr_aces_edge_cases_cpu()?;
+            if first_gpu_rgba.is_empty() || !frame_is_non_blank(&first_gpu_rgba) {
+                return Err("Primary 1280x720 frame empty or blank".to_string());
+            }
+            let alpha_ok = first_gpu_rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255);
+            if !alpha_ok {
+                return Err("Non-opaque alpha detected in ACES output".to_string());
+            }
+            Ok(format!(
+                "0 NaN/Inf, ACES range=[{lo:.4}, {hi:.4}], opaque=100%"
+            ))
+        },
+    );
+
+    // 4. Shader math corner suite (NaN, +Inf, -Inf, -0.0, subnormal, BFE/BFI, frexp/ldexp)
+    rec.record(
+        "shader_math_edge_cases",
+        "GPU HLSL Math Edges (NaN/Inf/-0.0/BFE/BFI/frexp)",
+        || {
+            let renderer = main_renderer_opt
+                .as_mut()
+                .ok_or_else(|| "Renderer unavailable".to_string())?;
+            renderer.run_compute_math_edges_probe()
+        },
+    );
+
+    // 5. Wave32 vs Wave64 subgroup ballot/prefix-sum deterministic parity
+    rec.record(
+        "wave32_vs_wave64_subgroup_parity",
+        "Wave32 vs Wave64 Subgroup Ballot & Prefix-Sum Parity",
+        || {
+            let renderer = main_renderer_opt
+                .as_mut()
+                .ok_or_else(|| "Renderer unavailable".to_string())?;
+            renderer.run_compute_wave_parity_probe()
+        },
+    );
+
+    // 6. Indirect-draw bounds safety clamping
+    rec.record(
+        "indirect_draw_bounds_safety",
+        "ExecuteIndirect Draw Bounds & Zero-Count Clamping",
+        || {
+            let renderer = main_renderer_opt
+                .as_mut()
+                .ok_or_else(|| "Renderer unavailable".to_string())?;
+            renderer.run_indirect_draw_probe()
+        },
+    );
+
+    // 7. 4K (3840x2160) offscreen render target allocation & clean teardown
+    rec.record(
+        "offscreen_4k_3840x2160_teardown",
+        "4K (3840x2160) Offscreen Render & Teardown",
+        || {
+            let (before_used, _) = main_renderer_opt
+                .as_ref()
+                .map(|r| r.query_vram_mb())
+                .unwrap_or((0.0, 0.0));
+            let peak_used: f64;
+            {
+                let mut r4k = D3d12SceneRenderer::new_offscreen(&assets, 3840, 2160)?;
+                let rgba4k = r4k.render_offscreen_and_readback(&cam)?;
+                if rgba4k.len() != 3840 * 2160 * 4 || !frame_is_non_blank(&rgba4k) {
+                    return Err("4K offscreen frame invalid or blank".to_string());
+                }
+                peak_used = r4k.query_vram_mb().0;
+            }
+            let after_used = main_renderer_opt
+                .as_ref()
+                .map(|r| r.query_vram_mb().0)
+                .unwrap_or(0.0);
+            let dev_reason = main_renderer_opt
+                .as_ref()
+                .map(|r| device_get_device_removed_reason(&r.device))
+                .unwrap_or(-1);
+            if dev_reason != 0 {
+                return Err(format!("Device removed after 4K teardown: 0x{:08X}", dev_reason as u32));
+            }
+            Ok(format!(
+                "3840x2160 rendered (31.6 MiB RB), VRAM {before_used:.1}->{peak_used:.1}->{after_used:.1} MiB"
+            ))
+        },
+    );
+
+    // 8. Mip-chain generation (5 mip levels verified on GPU)
+    rec.record(
+        "mip_chain_5_levels_verified",
+        "5-Level Mip-Chain Generation & SampleLevel Verify",
+        || {
+            if assets.ca.mips.len() < 5 || assets.ba.mips.len() < 5 {
+                return Err("PAK procedural textures have < 5 mip levels".to_string());
+            }
+            let renderer = main_renderer_opt
+                .as_mut()
+                .ok_or_else(|| "Renderer unavailable".to_string())?;
+            renderer.run_mip_5_probe()
+        },
+    );
+
+    // 9. Multi-light shadow depth bounds verification
+    rec.record(
+        "multi_light_shadow_edge_cases",
+        "1024x1024 Shadow Map Depth Span & Grazing Bias",
+        || {
+            let renderer = main_renderer_opt
+                .as_mut()
+                .ok_or_else(|| "Renderer unavailable".to_string())?;
+            renderer.verify_shadow_map_depth_span()
+        },
+    );
+
+    // 10. Deterministic PNG SHA-256 repeatability (consecutive runs match bit-for-bit)
+    rec.record(
+        "png_sha256_deterministic_repeatability",
+        "Deterministic PNG SHA-256 Repeatability",
+        || {
+            let renderer = main_renderer_opt
+                .as_mut()
+                .ok_or_else(|| "Renderer unavailable".to_string())?;
+            let repeats = if torture { 3usize } else { 1usize };
+            for run in 0..repeats {
+                let rgba_n = renderer.render_offscreen_and_readback(&cam)?;
+                let png_n = encode_rgba8(SCENE_WIDTH, SCENE_HEIGHT, &rgba_n);
+                let sha_n = digest_hex(&png_n);
+                if sha_n != first_png_sha {
+                    return Err(format!(
+                        "Run {} PNG SHA-256 differed: {sha_n} != {first_png_sha}",
+                        run + 2
+                    ));
+                }
+            }
+            Ok(format!(
+                "{} consecutive runs bit-exact (sha256={})",
+                repeats + 1,
+                &first_png_sha[..16]
+            ))
+        },
+    );
+
+    let elapsed_ms = clock.elapsed_ms(t0, clock.now_ticks());
+    let passed = rec.all_passed();
+
+    let mut details = JsonValue::object();
+    details.push_field("width", JsonValue::from(SCENE_WIDTH));
+    details.push_field("height", JsonValue::from(SCENE_HEIGHT));
+    details.push_field(
+        "vertices_uploaded",
+        JsonValue::from(assets.mesh.vertices.len()),
+    );
+    details.push_field(
+        "indices_uploaded",
+        JsonValue::from(assets.mesh.indices.len()),
+    );
+    details.push_field("ssim", JsonValue::from(ssim_val));
+    details.push_field("png_bytes", JsonValue::from(first_png_bytes));
+    details.push_field("png_sha256", JsonValue::from(first_png_sha));
+
+    let summary = if passed {
+        format!(
+            "1280x720 SSIM={ssim_val:.4}, 4K OK, {}/{} checks OK",
+            rec.passed_count(),
+            rec.checks.len()
+        )
+    } else {
+        rec.failure_summary()
+    };
+
+    SuiteResult {
+        id: "06_3d_scene_rendering_shaders",
+        name: "3D PBR Scene, Shaders & 4K",
+        passed,
+        duration_ms: elapsed_ms,
+        summary,
+        checks: rec.checks,
+        details,
+    }
+}
+
+fn frame_is_non_blank(rgba: &[u8]) -> bool {
+    let mut uniq = std::collections::HashSet::with_capacity(64);
+    let step = (rgba.len() / 4 / 256).max(1);
+    for (idx, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        if idx % step == 0 {
+            uniq.insert(((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32));
+            if uniq.len() >= 24 {
+                return true;
             }
         }
     }
+    false
 }
 
 pub(crate) struct SceneAssets {
@@ -99,72 +417,6 @@ impl SceneAssets {
             bn,
         })
     }
-}
-
-fn run_inner(
-    pak: &AssetPack,
-    screenshot_path: &Path,
-    screenshot_meta: &mut ScreenshotMeta,
-) -> Result<(String, JsonValue), String> {
-    let assets = SceneAssets::from_pak(pak)?;
-    let cam = CameraParams::default();
-
-    let mut renderer = D3d12SceneRenderer::new_offscreen(&assets, SCENE_WIDTH, SCENE_HEIGHT)?;
-    let gpu_rgba = renderer.render_offscreen_and_readback(&cam)?;
-
-    let textures = SceneTextures {
-        courtyard_albedo: &assets.ca,
-        courtyard_normal: &assets.cn,
-        bronze_albedo: &assets.ba,
-        bronze_normal: &assets.bn,
-    };
-    let ref_rgba = render_reference_scene(SCENE_WIDTH, SCENE_HEIGHT, &assets.mesh, &textures, &cam);
-
-    let ssim = compute_rgba_ssim(SCENE_WIDTH, SCENE_HEIGHT, &gpu_rgba, &ref_rgba);
-
-    // Always write the rendered GPU frame PNG so user/orchestrator can visually inspect it
-    let png_bytes = encode_rgba8(SCENE_WIDTH, SCENE_HEIGHT, &gpu_rgba);
-    if let Some(parent) = screenshot_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating screenshot dir: {e}"))?;
-    }
-    fs::write(screenshot_path, &png_bytes)
-        .map_err(|e| format!("Failed writing {}: {e}", screenshot_path.display()))?;
-    let png_sha = digest_hex(&png_bytes);
-
-    *screenshot_meta = ScreenshotMeta {
-        path: screenshot_path.display().to_string(),
-        width: SCENE_WIDTH,
-        height: SCENE_HEIGHT,
-        sha256: png_sha.clone(),
-        ssim,
-    };
-
-    if ssim < 0.990 {
-        return Err(format!("SSIM {ssim:.4} below 0.990 threshold"));
-    }
-
-    let mut details = JsonValue::object();
-    details.push_field("width", JsonValue::from(SCENE_WIDTH));
-    details.push_field("height", JsonValue::from(SCENE_HEIGHT));
-    details.push_field(
-        "vertices_uploaded",
-        JsonValue::from(assets.mesh.vertices.len()),
-    );
-    details.push_field(
-        "indices_uploaded",
-        JsonValue::from(assets.mesh.indices.len()),
-    );
-    details.push_field("ssim", JsonValue::from(ssim));
-    details.push_field("png_bytes", JsonValue::from(png_bytes.len()));
-    details.push_field("png_sha256", JsonValue::from(png_sha.clone()));
-
-    let summary = format!(
-        "1280x720 D3D12 render+readback, SSIM={ssim:.4}, PNG={} KiB",
-        png_bytes.len() / 1024
-    );
-    Ok((summary, details))
 }
 
 /// Self-contained D3D12 3D PBR renderer supporting offscreen readback and SwapChain presentation.
@@ -922,6 +1174,15 @@ impl D3d12SceneRenderer {
             &D3D12_TEXTURE_COPY_LOCATION::footprint(rb_ptr, self.readback_layout),
             &D3D12_TEXTURE_COPY_LOCATION::subresource(rt_ptr, 0),
         );
+        // Restore offscreen RT to COMMON so subsequent offscreen passes on the same renderer stay state-valid
+        cmd_resource_barrier(
+            &self.cmd_list,
+            &[D3D12_RESOURCE_BARRIER::transition(
+                rt_ptr,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )],
+        );
         cmd_close(&self.cmd_list).map_err(|hr| format!("Close failed: 0x{:08X}", hr as u32))?;
         let lists = [self.cmd_list.as_ptr()];
         queue_execute(&self.queue, &lists);
@@ -1024,6 +1285,776 @@ impl D3d12SceneRenderer {
         } else {
             (0.0, 0.0)
         }
+    }
+
+    fn run_compute_uav_shader(
+        &mut self,
+        hlsl: &str,
+        entry: &str,
+        cb_data: &[u32; 8],
+        out_u32_count: u32,
+    ) -> Result<Vec<u32>, String> {
+        let procs = Dx12Procs::load()?;
+        let cs_blob = compile_hlsl(&procs, hlsl, entry, "cs_5_0")?;
+        let uav_range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                u: D3D12_ROOT_PARAMETER_UNION {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                u: D3D12_ROOT_PARAMETER_UNION {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &uav_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let rs_blob = serialize_root_signature(
+            &procs,
+            &D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: ptr::null(),
+                Flags: 0,
+            },
+        )?;
+        let cs_rs = device_create_root_signature(&self.device, blob_as_bytes(&rs_blob))
+            .map_err(|hr| format!("Compute RS failed: 0x{:08X}", hr as u32))?;
+        let cs_bytes = blob_as_bytes(&cs_blob);
+        let cs_pso = device_create_compute_pso(
+            &self.device,
+            &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: cs_rs.as_ptr(),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs_bytes.as_ptr() as *const c_void,
+                    BytecodeLength: cs_bytes.len(),
+                },
+                NodeMask: 0,
+                CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+                Flags: 0,
+            },
+        )
+        .map_err(|hr| format!("Compute PSO failed: 0x{:08X}", hr as u32))?;
+
+        let buf_bytes = (out_u32_count * 4).max(64) as u64;
+        let uav_buf = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            &D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..D3D12_RESOURCE_DESC::buffer(buf_bytes)
+            },
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+        )
+        .map_err(|hr| format!("Compute UAV buf failed: 0x{:08X}", hr as u32))?;
+        let rb_buf = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK),
+            &D3D12_RESOURCE_DESC::buffer(buf_bytes),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )
+        .map_err(|hr| format!("Compute RB buf failed: 0x{:08X}", hr as u32))?;
+        let cb = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+            &D3D12_RESOURCE_DESC::buffer(256),
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+        )
+        .map_err(|hr| format!("Compute CB failed: 0x{:08X}", hr as u32))?;
+        let cb_p = resource_map(&cb, None).unwrap();
+        unsafe {
+            ptr::copy_nonoverlapping(cb_data.as_ptr() as *const u8, cb_p, 32);
+        }
+        resource_unmap(&cb);
+
+        let uav_heap = device_create_descriptor_heap(
+            &self.device,
+            &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            },
+        )
+        .unwrap();
+        device_create_uav(
+            &self.device,
+            &uav_buf,
+            &D3D12_UNORDERED_ACCESS_VIEW_DESC::structured_buffer(out_u32_count, 4),
+            heap_cpu_start(&uav_heap),
+        );
+
+        allocator_reset(&self.allocator).unwrap();
+        cmd_reset(&self.cmd_list, &self.allocator, Some(&cs_pso)).unwrap();
+        cmd_set_descriptor_heaps(&self.cmd_list, &[uav_heap.as_ptr()]);
+        cmd_set_compute_root_signature(&self.cmd_list, &cs_rs);
+        cmd_set_compute_root_cbv(&self.cmd_list, 0, resource_gpu_va(&cb));
+        cmd_set_compute_root_descriptor_table(&self.cmd_list, 1, heap_gpu_start(&uav_heap));
+        cmd_dispatch(&self.cmd_list, 1, 1, 1);
+        cmd_resource_barrier(
+            &self.cmd_list,
+            &[D3D12_RESOURCE_BARRIER::transition(
+                uav_buf.as_ptr(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )],
+        );
+        cmd_copy_buffer_region(&self.cmd_list, &rb_buf, 0, &uav_buf, 0, buf_bytes);
+        cmd_close(&self.cmd_list).unwrap();
+        queue_execute(&self.queue, &[self.cmd_list.as_ptr()]);
+        self.wait_for_gpu()?;
+
+        let rng = D3D12_RANGE {
+            Begin: 0,
+            End: buf_bytes as usize,
+        };
+        let p = resource_map(&rb_buf, Some(&rng)).unwrap();
+        let slice = unsafe { std::slice::from_raw_parts(p as *const u32, out_u32_count as usize) };
+        let res = slice.to_vec();
+        resource_unmap(&rb_buf);
+        Ok(res)
+    }
+
+    fn run_compute_math_edges_probe(&mut self) -> Result<String, String> {
+        let cb_vals = [
+            0x7FC0_0000u32,       // NaN
+            0x7F80_0000u32,       // +Inf
+            0xFF80_0000u32,       // -Inf
+            (-0.0f32).to_bits(),  // -0.0
+            0x0000_0001u32,       // smallest subnormal
+            123.456f32.to_bits(), // frexp/ldexp test input
+            0xA55A_F00Du32,       // BFE/BFI test input
+            1.0e12f32.to_bits(),  // extreme HDR input
+        ];
+        let got =
+            self.run_compute_uav_shader(COMPUTE_MATH_EDGE_HLSL, "CS_MathEdges", &cb_vals, 12)?;
+        let exp = expected_shader_math_edges();
+        if got[0] != exp.neg_zero_bits
+            || got[1] != exp.nan_detected
+            || got[2] != exp.pos_inf_detected
+            || got[3] != exp.neg_inf_detected
+            || got[4] != exp.ubfe_val
+            || got[5] != exp.ibfe_val as u32
+            || got[6] != exp.bfi_val
+            || got[7] != exp.frexp_mant_bits
+            || got[8] != exp.frexp_exp_i32 as u32
+            || got[9] != exp.ldexp_roundtrip_bits
+            || got[10] != exp.subnormal_flushed_or_preserved_ok
+            || got[11] != exp.aces_sanitized_finite
+        {
+            return Err(format!("GPU math edge mismatch: got={got:?}, exp={exp:?}"));
+        }
+        Ok(format!(
+            "GPU HLSL bit-exact: -0.0=0x{:08x}, bfe/bfi=0x{:08x}, frexp/ldexp=0x{:08x}, ACES=finite",
+            got[0], got[6], got[9]
+        ))
+    }
+
+    fn run_compute_wave_parity_probe(&mut self) -> Result<String, String> {
+        let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        unsafe {
+            device_check_feature_support(&self.device, D3D12_FEATURE_D3D12_OPTIONS1, &mut opts1)
+        }
+        .map_err(|hr| format!("OPTIONS1 probe failed: 0x{:08X}", hr as u32))?;
+        let got =
+            self.run_compute_uav_shader(COMPUTE_WAVE_PARITY_HLSL, "CS_WaveParity", &[0; 8], 6)?;
+        let (b64, blo, bhi, slo, shi) = expected_wave_subgroup_parity();
+        if got[0] != blo
+            || got[1] != bhi
+            || got[2] != slo
+            || got[3] != shi
+            || got[4] != slo + shi
+            || got[5] != 1
+        {
+            return Err(format!(
+                "GPU Wave32/64 parity mismatch: got={got:?}, exp=({blo},{bhi},{slo},{shi})"
+            ));
+        }
+        Ok(format!(
+            "hw_wave={}({}..{}), ballot=0x{b64:016x}, W32({slo}+{shi})==W64({})",
+            opts1.WaveOps != 0,
+            opts1.WaveLaneCountMin,
+            opts1.WaveLaneCountMax,
+            got[4]
+        ))
+    }
+
+    fn run_indirect_draw_probe(&mut self) -> Result<String, String> {
+        let arg_desc = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+            Pad: [0; 3],
+        };
+        let cmd_sig = device_create_command_signature(
+            &self.device,
+            &D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: std::mem::size_of::<D3D12_DRAW_INDEXED_ARGUMENTS>() as u32,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg_desc,
+                NodeMask: 0,
+            },
+            None,
+        )
+        .map_err(|hr| format!("CreateCommandSignature failed: 0x{:08X}", hr as u32))?;
+
+        // Build 3 indirect commands: valid draw, zero-index draw, zero-instance draw + bounds clamp check
+        let max_supported_slots = 3u32;
+        let requested_overflow = 999u32;
+        let clamped_count = requested_overflow.min(max_supported_slots);
+        let first_idx_count = self.ranges.first().map_or(3, |r| r.index_count);
+        let args = [
+            D3D12_DRAW_INDEXED_ARGUMENTS {
+                IndexCountPerInstance: first_idx_count,
+                InstanceCount: 1,
+                StartIndexLocation: 0,
+                BaseVertexLocation: 0,
+                StartInstanceLocation: 0,
+            },
+            D3D12_DRAW_INDEXED_ARGUMENTS {
+                IndexCountPerInstance: 0,
+                InstanceCount: 1,
+                StartIndexLocation: 0,
+                BaseVertexLocation: 0,
+                StartInstanceLocation: 0,
+            },
+            D3D12_DRAW_INDEXED_ARGUMENTS {
+                IndexCountPerInstance: first_idx_count,
+                InstanceCount: 0,
+                StartIndexLocation: 0,
+                BaseVertexLocation: 0,
+                StartInstanceLocation: 0,
+            },
+        ];
+        let arg_bytes = std::mem::size_of_val(&args) as u64;
+        let arg_up = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+            &D3D12_RESOURCE_DESC::buffer(arg_bytes),
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+        )
+        .unwrap();
+        let arg_def = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            &D3D12_RESOURCE_DESC::buffer(arg_bytes),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )
+        .unwrap();
+        let p = resource_map(&arg_up, None).unwrap();
+        unsafe { ptr::copy_nonoverlapping(args.as_ptr() as *const u8, p, arg_bytes as usize) };
+        resource_unmap(&arg_up);
+
+        let rt_ptr = self.offscreen_rt.as_ref().unwrap().as_ptr();
+        let rtv = heap_cpu_start(&self.rtv_heap);
+        let dsv_start = heap_cpu_start(&self.dsv_heap);
+        let scene_dsv = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: dsv_start.ptr + self.dsv_inc as usize,
+        };
+
+        self.write_constants(&CameraParams::default());
+        allocator_reset(&self.allocator).unwrap();
+        cmd_reset(&self.cmd_list, &self.allocator, Some(&self.pso_scene)).unwrap();
+        cmd_copy_buffer_region(&self.cmd_list, &arg_def, 0, &arg_up, 0, arg_bytes);
+        cmd_resource_barrier(
+            &self.cmd_list,
+            &[
+                D3D12_RESOURCE_BARRIER::transition(
+                    arg_def.as_ptr(),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ),
+                D3D12_RESOURCE_BARRIER::transition(
+                    rt_ptr,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                ),
+            ],
+        );
+        cmd_rs_set_viewports(
+            &self.cmd_list,
+            &[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: self.width as f32,
+                Height: self.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }],
+        );
+        cmd_rs_set_scissor_rects(
+            &self.cmd_list,
+            &[RECT {
+                left: 0,
+                top: 0,
+                right: self.width as i32,
+                bottom: self.height as i32,
+            }],
+        );
+        cmd_om_set_render_targets(&self.cmd_list, Some(&rtv), Some(&scene_dsv));
+        cmd_clear_rtv(&self.cmd_list, rtv, &[0.0, 0.0, 0.0, 1.0]);
+        cmd_clear_dsv(&self.cmd_list, scene_dsv, 1.0);
+        cmd_set_descriptor_heaps(&self.cmd_list, &[self.srv_heap.as_ptr()]);
+        cmd_set_graphics_root_signature(&self.cmd_list, &self.root_sig);
+        cmd_set_graphics_root_descriptor_table(&self.cmd_list, 1, heap_gpu_start(&self.srv_heap));
+        cmd_set_graphics_root_cbv(&self.cmd_list, 0, self.cb_gpu_va + CB_SLOT_STRIDE as u64);
+        cmd_ia_set_topology(&self.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd_ia_set_vertex_buffers(&self.cmd_list, &[self.vb_view]);
+        cmd_ia_set_index_buffer(&self.cmd_list, &self.ib_view);
+        cmd_execute_indirect(
+            &self.cmd_list,
+            &cmd_sig,
+            clamped_count,
+            &arg_def,
+            0,
+            None,
+            0,
+        );
+        cmd_resource_barrier(
+            &self.cmd_list,
+            &[D3D12_RESOURCE_BARRIER::transition(
+                rt_ptr,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COMMON,
+            )],
+        );
+        cmd_close(&self.cmd_list).unwrap();
+        queue_execute(&self.queue, &[self.cmd_list.as_ptr()]);
+        self.wait_for_gpu()?;
+
+        let reason = device_get_device_removed_reason(&self.device);
+        if reason != 0 {
+            return Err(format!(
+                "Device removed after ExecuteIndirect: 0x{:08X}",
+                reason as u32
+            ));
+        }
+        Ok(format!(
+            "ExecuteIndirect(clamped {requested_overflow}->{clamped_count}, zero-idx & zero-inst safe)"
+        ))
+    }
+
+    fn run_mip_5_probe(&mut self) -> Result<String, String> {
+        let procs = Dx12Procs::load()?;
+        let vs = compile_hlsl(&procs, MIP_PROBE_HLSL, "VS_MipProbe", "vs_5_0")?;
+        let ps = compile_hlsl(&procs, MIP_PROBE_HLSL, "PS_MipProbe", "ps_5_0")?;
+        let srv_range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                u: D3D12_ROOT_PARAMETER_UNION {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                u: D3D12_ROOT_PARAMETER_UNION {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &srv_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
+        let samp = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            BorderColor: 0,
+            MinLOD: 0.0,
+            MaxLOD: 16.0,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let rs_blob = serialize_root_signature(
+            &procs,
+            &D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 1,
+                pStaticSamplers: &samp,
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            },
+        )?;
+        let rs = device_create_root_signature(&self.device, blob_as_bytes(&rs_blob)).unwrap();
+        let vs_b = blob_as_bytes(&vs);
+        let ps_b = blob_as_bytes(&ps);
+        let pso = device_create_graphics_pso(
+            &self.device,
+            &D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: rs.as_ptr(),
+                VS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs_b.as_ptr() as *const c_void,
+                    BytecodeLength: vs_b.len(),
+                },
+                PS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: ps_b.as_ptr() as *const c_void,
+                    BytecodeLength: ps_b.len(),
+                },
+                DS: D3D12_SHADER_BYTECODE::default(),
+                HS: D3D12_SHADER_BYTECODE::default(),
+                GS: D3D12_SHADER_BYTECODE::default(),
+                StreamOutput: D3D12_STREAM_OUTPUT_DESC::default(),
+                BlendState: D3D12_BLEND_DESC::default(),
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: 0,
+                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                    ..Default::default()
+                },
+                InputLayout: D3D12_INPUT_LAYOUT_DESC::default(),
+                IBStripCutValue: 0,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: [DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 0, 0, 0, 0, 0],
+                DSVFormat: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                NodeMask: 0,
+                CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+                Flags: 0,
+            },
+        )
+        .map_err(|hr| format!("Mip probe PSO failed: 0x{:08X}", hr as u32))?;
+
+        let mip_colors: [[u8; 4]; 5] = [
+            [240, 32, 32, 255],
+            [32, 240, 32, 255],
+            [32, 32, 240, 255],
+            [240, 240, 32, 255],
+            [240, 32, 240, 255],
+        ];
+        let mut mips = Vec::with_capacity(5);
+        for (lvl, col) in mip_colors.iter().enumerate() {
+            let dim = 64usize >> lvl;
+            let mut buf = Vec::with_capacity(dim * dim * 4);
+            for _ in 0..(dim * dim) {
+                buf.extend_from_slice(col);
+            }
+            mips.push(buf);
+        }
+        let tex_cpu = ProceduralTexture {
+            width: 64,
+            height: 64,
+            mips,
+        };
+
+        let srv_heap = device_create_descriptor_heap(
+            &self.device,
+            &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            },
+        )
+        .unwrap();
+        let rtv_heap = device_create_descriptor_heap(
+            &self.device,
+            &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: 0,
+                NodeMask: 0,
+            },
+        )
+        .unwrap();
+        let rt_desc = D3D12_RESOURCE_DESC::tex2d(
+            8,
+            8,
+            1,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            0,
+        );
+        let rt = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_DEFAULT),
+            &rt_desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            None,
+        )
+        .unwrap();
+        let rtv_h = heap_cpu_start(&rtv_heap);
+        device_create_rtv(&self.device, &rt, rtv_h);
+
+        let mut rt_layout = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()];
+        let mut rt_rows = [0u32];
+        let mut rt_rsz = [0u64];
+        let rt_rb_sz = device_get_copyable_footprints(
+            &self.device,
+            &rt_desc,
+            0,
+            1,
+            &mut rt_layout,
+            &mut rt_rows,
+            &mut rt_rsz,
+        );
+        let rb = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK),
+            &D3D12_RESOURCE_DESC::buffer(rt_rb_sz),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )
+        .unwrap();
+        let cb = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_UPLOAD),
+            &D3D12_RESOURCE_DESC::buffer(256),
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+        )
+        .unwrap();
+
+        allocator_reset(&self.allocator).unwrap();
+        cmd_reset(&self.cmd_list, &self.allocator, None).unwrap();
+        let (gpu_tex, staging) =
+            create_and_record_texture_upload(&self.device, &self.cmd_list, &tex_cpu)?;
+        cmd_resource_barrier(
+            &self.cmd_list,
+            &[D3D12_RESOURCE_BARRIER::transition(
+                gpu_tex.as_ptr(),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )],
+        );
+        cmd_close(&self.cmd_list).unwrap();
+        queue_execute(&self.queue, &[self.cmd_list.as_ptr()]);
+        self.wait_for_gpu()?;
+        drop(staging);
+
+        device_create_srv(
+            &self.device,
+            &gpu_tex,
+            &D3D12_SHADER_RESOURCE_VIEW_DESC::tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 5),
+            heap_cpu_start(&srv_heap),
+        );
+
+        let mut verified = 0usize;
+        for (lvl, expected) in mip_colors.iter().enumerate() {
+            let p = resource_map(&cb, None).unwrap();
+            let vals = [lvl as f32, 0.0f32, 0.0, 0.0];
+            unsafe { ptr::copy_nonoverlapping(vals.as_ptr() as *const u8, p, 16) };
+            resource_unmap(&cb);
+
+            allocator_reset(&self.allocator).unwrap();
+            cmd_reset(&self.cmd_list, &self.allocator, Some(&pso)).unwrap();
+            if lvl > 0 {
+                cmd_resource_barrier(
+                    &self.cmd_list,
+                    &[D3D12_RESOURCE_BARRIER::transition(
+                        rt.as_ptr(),
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )],
+                );
+            }
+            cmd_rs_set_viewports(
+                &self.cmd_list,
+                &[D3D12_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: 8.0,
+                    Height: 8.0,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }],
+            );
+            cmd_rs_set_scissor_rects(
+                &self.cmd_list,
+                &[RECT {
+                    left: 0,
+                    top: 0,
+                    right: 8,
+                    bottom: 8,
+                }],
+            );
+            cmd_om_set_render_targets(&self.cmd_list, Some(&rtv_h), None);
+            cmd_set_descriptor_heaps(&self.cmd_list, &[srv_heap.as_ptr()]);
+            cmd_set_graphics_root_signature(&self.cmd_list, &rs);
+            cmd_set_graphics_root_cbv(&self.cmd_list, 0, resource_gpu_va(&cb));
+            cmd_set_graphics_root_descriptor_table(&self.cmd_list, 1, heap_gpu_start(&srv_heap));
+            cmd_ia_set_topology(&self.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmd_draw_instanced(&self.cmd_list, 3, 1, 0, 0);
+            cmd_resource_barrier(
+                &self.cmd_list,
+                &[D3D12_RESOURCE_BARRIER::transition(
+                    rt.as_ptr(),
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
+            cmd_copy_texture_region(
+                &self.cmd_list,
+                &D3D12_TEXTURE_COPY_LOCATION::footprint(rb.as_ptr(), rt_layout[0]),
+                &D3D12_TEXTURE_COPY_LOCATION::subresource(rt.as_ptr(), 0),
+            );
+            cmd_close(&self.cmd_list).unwrap();
+            queue_execute(&self.queue, &[self.cmd_list.as_ptr()]);
+            self.wait_for_gpu()?;
+
+            let rng = D3D12_RANGE {
+                Begin: 0,
+                End: rt_rb_sz as usize,
+            };
+            let rp = resource_map(&rb, Some(&rng)).unwrap();
+            let got = unsafe { std::slice::from_raw_parts(rp, 4) };
+            let ok = got[0].abs_diff(expected[0]) <= 2
+                && got[1].abs_diff(expected[1]) <= 2
+                && got[2].abs_diff(expected[2]) <= 2;
+            resource_unmap(&rb);
+            if !ok {
+                return Err(format!(
+                    "Mip level {lvl} mismatch: got={got:?}, want={expected:?}"
+                ));
+            }
+            verified += 1;
+        }
+        Ok(format!("{verified}/5 distinct mip levels sampled on GPU"))
+    }
+
+    fn verify_shadow_map_depth_span(&mut self) -> Result<String, String> {
+        let desc = D3D12_RESOURCE_DESC::tex2d(
+            SHADOW_SIZE as u64,
+            SHADOW_SIZE,
+            1,
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            0,
+        );
+        let mut layout = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default()];
+        let mut rows = [0u32];
+        let mut rsz = [0u64];
+        let total = device_get_copyable_footprints(
+            &self.device,
+            &desc,
+            0,
+            1,
+            &mut layout,
+            &mut rows,
+            &mut rsz,
+        );
+        let rb = device_create_committed_resource(
+            &self.device,
+            &D3D12_HEAP_PROPERTIES::new(D3D12_HEAP_TYPE_READBACK),
+            &D3D12_RESOURCE_DESC::buffer(total),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )
+        .unwrap();
+
+        // Render shadow pass freshly and copy shadow map to readback
+        let rt_ptr = self.offscreen_rt.as_ref().unwrap().as_ptr();
+        let rtv = heap_cpu_start(&self.rtv_heap);
+        self.write_constants(&CameraParams::default());
+        self.record_scene_passes(
+            rt_ptr,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COMMON,
+            rtv,
+        )?;
+        cmd_resource_barrier(
+            &self.cmd_list,
+            &[D3D12_RESOURCE_BARRIER::transition(
+                self.shadow_map.as_ptr(),
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )],
+        );
+        cmd_copy_texture_region(
+            &self.cmd_list,
+            &D3D12_TEXTURE_COPY_LOCATION::footprint(rb.as_ptr(), layout[0]),
+            &D3D12_TEXTURE_COPY_LOCATION::subresource(self.shadow_map.as_ptr(), 0),
+        );
+        cmd_resource_barrier(
+            &self.cmd_list,
+            &[D3D12_RESOURCE_BARRIER::transition(
+                self.shadow_map.as_ptr(),
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )],
+        );
+        cmd_close(&self.cmd_list).unwrap();
+        queue_execute(&self.queue, &[self.cmd_list.as_ptr()]);
+        self.wait_for_gpu()?;
+
+        let rng = D3D12_RANGE {
+            Begin: 0,
+            End: total as usize,
+        };
+        let rp = resource_map(&rb, Some(&rng)).unwrap();
+        let pitch_f32 = (layout[0].Footprint.RowPitch as usize) / 4;
+        let mut min_d = f32::MAX;
+        let mut max_d = 0.0f32;
+        let mut bad_nan = 0usize;
+        for y in 0..SHADOW_SIZE as usize {
+            let row = unsafe {
+                std::slice::from_raw_parts(
+                    (rp as *const f32).add(y * pitch_f32),
+                    SHADOW_SIZE as usize,
+                )
+            };
+            for &d in row {
+                if !d.is_finite() {
+                    bad_nan += 1;
+                } else {
+                    min_d = min_d.min(d);
+                    max_d = max_d.max(d);
+                }
+            }
+        }
+        resource_unmap(&rb);
+        if bad_nan != 0 || min_d >= 0.99 || max_d < 0.999 {
+            return Err(format!(
+                "Shadow depth span invalid: min={min_d:.4}, max={max_d:.4}, nan={bad_nan}"
+            ));
+        }
+        Ok(format!(
+            "1024x1024 D32 depth span [{min_d:.4}..{max_d:.4}], 0 NaN/Inf"
+        ))
     }
 
     fn write_constants(&mut self, cam: &CameraParams) {

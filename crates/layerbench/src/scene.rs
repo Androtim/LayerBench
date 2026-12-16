@@ -1,6 +1,6 @@
 //! 3D architectural scene transforms, HLSL shaders, and deterministic PBR software reference renderer.
 
-use crate::math::{Mat4, Vec2, Vec3, Vec4, aces_filmic, linear_to_srgb_u8};
+use crate::math::{Mat4, Vec2, Vec3, Vec4, aces_filmic, linear_to_srgb, linear_to_srgb_u8};
 use crate::pak::{ProceduralMeshBundle, ProceduralTexture, SceneVertex};
 
 pub const SCENE_WIDTH: u32 = 1280;
@@ -185,7 +185,7 @@ float3 AcesFilmic(float3 x)
     float c = 2.43;
     float d = 0.59;
     float e = 0.14;
-    x = max(x, 0.0);
+    x = clamp(x, 0.0, 1.0e6);
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
@@ -956,6 +956,299 @@ fn eval_pbr(
     (diff + spec) * radiance * ndotl
 }
 
+/// Pure-Rust IEEE-754 `frexp` matching HLSL `frexp(float, out float)`: returns `(mantissa, exp)`.
+pub fn ieee_frexp_f32(x: f32) -> (f32, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    let bits = x.to_bits();
+    let sign = bits & 0x8000_0000;
+    let mut exp = ((bits >> 23) & 0xFF) as i32;
+    let mut frac = bits & 0x007F_FFFF;
+    if exp == 0 {
+        // Subnormal normalization
+        let norm = x * (1u64 << 24) as f32;
+        let nb = norm.to_bits();
+        exp = (((nb >> 23) & 0xFF) as i32) - 24;
+        frac = nb & 0x007F_FFFF;
+    }
+    let out_exp = exp - 126;
+    let mant_bits = sign | (126u32 << 23) | frac;
+    (f32::from_bits(mant_bits), out_exp)
+}
+
+/// Pure-Rust `ldexp` (`m * 2^exp`) matching HLSL `ldexp(float, float)`.
+pub fn ieee_ldexp_f32(m: f32, exp: i32) -> f32 {
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    m * (exp as f32).exp2()
+}
+
+/// Deterministic CPU reference results for GPU shader math corner cases (`NaN`, `+/-Inf`, `-0.0`, subnormal, `BFE`/`BFI`, `frexp`/`ldexp`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderMathExpectations {
+    pub neg_zero_bits: u32,
+    pub nan_detected: u32,
+    pub pos_inf_detected: u32,
+    pub neg_inf_detected: u32,
+    pub ubfe_val: u32,
+    pub ibfe_val: i32,
+    pub bfi_val: u32,
+    pub frexp_mant_bits: u32,
+    pub frexp_exp_i32: i32,
+    pub ldexp_roundtrip_bits: u32,
+    pub subnormal_flushed_or_preserved_ok: u32,
+    pub aces_sanitized_finite: u32,
+}
+
+/// Evaluates deterministic expected values for the shader math edge-case suite.
+pub fn expected_shader_math_edges() -> ShaderMathExpectations {
+    let val = 123.456f32;
+    let (m, e) = ieee_frexp_f32(val);
+    let rt = ieee_ldexp_f32(m, e);
+
+    let bits = 0xA55A_F00Du32;
+    let ubfe = (bits >> 4) & ((1u32 << 12) - 1); // 0xf00
+    let ibfe = ((bits as i32) << (32 - 4 - 12)) >> (32 - 12); // -256 (12-bit signed)
+    let bfi_mask = ((1u32 << 8) - 1) << 8;
+    let bfi = (bits & !bfi_mask) | ((0x5Au32 << 8) & bfi_mask);
+
+    ShaderMathExpectations {
+        neg_zero_bits: (-0.0f32).to_bits(),
+        nan_detected: 1,
+        pos_inf_detected: 1,
+        neg_inf_detected: 1,
+        ubfe_val: ubfe,
+        ibfe_val: ibfe,
+        bfi_val: bfi,
+        frexp_mant_bits: m.to_bits(),
+        frexp_exp_i32: e,
+        ldexp_roundtrip_bits: rt.to_bits(),
+        subnormal_flushed_or_preserved_ok: 1,
+        aces_sanitized_finite: 1,
+    }
+}
+
+/// Evaluates extreme HDR ACES tone mapping + sRGB encoding on CPU to verify zero NaN/Inf.
+pub fn verify_hdr_aces_edge_cases_cpu() -> Result<(f32, f32), String> {
+    let samples = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(-0.0, 1e-20, 1e-38),
+        Vec3::new(1.0, 4.0, 16.0),
+        Vec3::new(1000.0, 50_000.0, 1e12),
+        Vec3::new(f32::MAX * 0.25, -5.0, 0.5),
+    ];
+    let mut min_out = f32::MAX;
+    let mut max_out = 0.0f32;
+    for c in samples {
+        let mapped = aces_filmic(c);
+        for ch in [mapped.x, mapped.y, mapped.z] {
+            let srgb = linear_to_srgb(ch);
+            if !ch.is_finite() || !srgb.is_finite() || !(0.0..=1.0).contains(&srgb) {
+                return Err(format!(
+                    "HDR ACES edge output invalid: ch={ch}, srgb={srgb}"
+                ));
+            }
+            min_out = min_out.min(srgb);
+            max_out = max_out.max(srgb);
+        }
+    }
+    Ok((min_out, max_out))
+}
+
+/// Computes deterministic expected Wave64 ballot (`u64`), Wave32 low/high ballots, and inclusive prefix sum.
+pub fn expected_wave_subgroup_parity() -> (u64, u32, u32, u32, u32) {
+    let mut ballot64 = 0u64;
+    let mut vals = [0u32; 64];
+    for (lane, slot) in vals.iter_mut().enumerate() {
+        let active = (lane % 3) != 0;
+        if active {
+            ballot64 |= 1u64 << lane;
+            *slot = (lane as u32) + 1;
+        }
+    }
+    let ballot32_lo = (ballot64 & 0xFFFF_FFFF) as u32;
+    let ballot32_hi = (ballot64 >> 32) as u32;
+    let prefix_sum_last_lo: u32 = vals[..32].iter().sum();
+    let prefix_sum_last_hi: u32 = vals[32..].iter().sum();
+    (
+        ballot64,
+        ballot32_lo,
+        ballot32_hi,
+        prefix_sum_last_lo,
+        prefix_sum_last_hi,
+    )
+}
+
+/// HLSL `cs_5_0` shader testing IEEE edge cases (`NaN`, `+/-Inf`, `-0.0`, subnormals, `BFE`/`BFI`, `frexp`/`ldexp`, HDR ACES).
+pub const COMPUTE_MATH_EDGE_HLSL: &str = r#"
+cbuffer EdgeInputs : register(b0)
+{
+    uint4 u_special_bits; // x=NaN, y=+Inf, z=-Inf, w=-0.0
+    uint4 u_misc_bits;    // x=subnormal, y=frexp_val_bits(123.456), z=0xA55AF00D, w=hdr_extreme_bits
+};
+
+RWStructuredBuffer<uint> out_buf : register(u0);
+
+float SafeSanitizeFinite(float v)
+{
+    uint b = asuint(v);
+    uint abs_b = b & 0x7FFFFFFFu;
+    return (abs_b >= 0x7F800000u) ? 0.0f : v;
+}
+
+float AcesFilmicScalar(float x)
+{
+    x = clamp(SafeSanitizeFinite(x), 0.0f, 1.0e6f);
+    float a = 2.51f;
+    float b = 0.03f;
+    float c = 2.43f;
+    float d = 0.59f;
+    float e = 0.14f;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+[numthreads(1, 1, 1)]
+void CS_MathEdges(uint3 tid : SV_DispatchThreadID)
+{
+    uint nan_b = u_special_bits.x;
+    uint pinf_b = u_special_bits.y;
+    uint ninf_b = u_special_bits.z;
+    float neg_zero = asfloat(u_special_bits.w);
+    float subnorm = asfloat(u_misc_bits.x);
+    float fval = asfloat(u_misc_bits.y);
+    uint bit_src = u_misc_bits.z;
+
+    out_buf[0] = asuint(neg_zero);
+    out_buf[1] = ((nan_b & 0x7FFFFFFFu) > 0x7F800000u) ? 1u : 0u;
+    out_buf[2] = (pinf_b == 0x7F800000u) ? 1u : 0u;
+    out_buf[3] = (ninf_b == 0xFF800000u) ? 1u : 0u;
+
+    // Unsigned / signed bitfield extract & insert
+    uint ubfe = (bit_src >> 4u) & ((1u << 12u) - 1u);
+    int ibfe = (int(bit_src << (32u - 4u - 12u))) >> (32u - 12u);
+    uint bfi_mask = ((1u << 8u) - 1u) << 8u;
+    uint bfi = (bit_src & ~bfi_mask) | ((0x5Au << 8u) & bfi_mask);
+    out_buf[4] = ubfe;
+    out_buf[5] = asuint(ibfe);
+    out_buf[6] = bfi;
+
+    // frexp / ldexp roundtrip
+    float fexp = 0.0f;
+    float fmant = frexp(fval, fexp);
+    float frebuilt = ldexp(fmant, fexp);
+    out_buf[7] = asuint(fmant);
+    out_buf[8] = asuint(int(fexp));
+    out_buf[9] = asuint(frebuilt);
+
+    // Subnormal either preserves bit 0x1 or flushes cleanly to +0.0 without NaN
+    uint sub_mul = asuint(subnorm * 2.0f);
+    out_buf[10] = (sub_mul == 0x00000002u || sub_mul == 0u) ? 1u : 0u;
+
+    // Extreme HDR ACES must remain finite and in [0, 1]
+    float hdr_in = asfloat(u_misc_bits.w);
+    float aces_nan = AcesFilmicScalar(asfloat(nan_b));
+    float aces_pinf = AcesFilmicScalar(asfloat(pinf_b));
+    float aces_hdr = AcesFilmicScalar(hdr_in);
+    bool all_ok = (aces_nan >= 0.0f && aces_nan <= 1.0f)
+        && (aces_pinf >= 0.0f && aces_pinf <= 1.0f)
+        && (aces_hdr >= 0.0f && aces_hdr <= 1.0f)
+        && ((asuint(aces_hdr) & 0x7FFFFFFFu) < 0x7F800000u);
+    out_buf[11] = all_ok ? 1u : 0u;
+}
+"#;
+
+/// HLSL `cs_5_0` shader verifying deterministic Wave32 vs Wave64 subgroup ballot & prefix-sum parity.
+pub const COMPUTE_WAVE_PARITY_HLSL: &str = r#"
+RWStructuredBuffer<uint> wave_out : register(u0);
+
+groupshared uint gs_active[64];
+groupshared uint gs_val[64];
+groupshared uint gs_prefix64[64];
+groupshared uint gs_prefix32[64];
+
+[numthreads(64, 1, 1)]
+void CS_WaveParity(uint3 gtid : SV_GroupThreadID)
+{
+    uint lane = gtid.x;
+    bool active = (lane % 3u) != 0u;
+    gs_active[lane] = active ? 1u : 0u;
+    gs_val[lane] = active ? (lane + 1u) : 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0u)
+    {
+        uint ballot_lo = 0u;
+        uint ballot_hi = 0u;
+        uint running64 = 0u;
+        for (uint i = 0u; i < 64u; i++)
+        {
+            if (gs_active[i] != 0u)
+            {
+                if (i < 32u)
+                    ballot_lo |= (1u << i);
+                else
+                    ballot_hi |= (1u << (i - 32u));
+            }
+            running64 += gs_val[i];
+            gs_prefix64[i] = running64;
+        }
+
+        uint run32_lo = 0u;
+        uint run32_hi = 0u;
+        for (uint j = 0u; j < 32u; j++)
+        {
+            run32_lo += gs_val[j];
+            gs_prefix32[j] = run32_lo;
+            run32_hi += gs_val[32u + j];
+            gs_prefix32[32u + j] = run32_hi;
+        }
+
+        wave_out[0] = ballot_lo;
+        wave_out[1] = ballot_hi;
+        wave_out[2] = gs_prefix32[31];
+        wave_out[3] = gs_prefix32[63];
+        wave_out[4] = gs_prefix64[63];
+        // Parity invariant: Wave64 total equals Wave32_lo + Wave32_hi
+        wave_out[5] = (gs_prefix64[63] == (gs_prefix32[31] + gs_prefix32[63])) ? 1u : 0u;
+    }
+}
+"#;
+
+/// HLSL `vs_5_0`/`ps_5_0` shader probing mip-level sampling (`0..4`) cleanly.
+pub const MIP_PROBE_HLSL: &str = r#"
+cbuffer MipCB : register(b0)
+{
+    float4 u_mip_params; // x = mip_level
+};
+
+Texture2D<float4> tex_mip : register(t0);
+SamplerState samp_pt : register(s0);
+
+struct OutV
+{
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+OutV VS_MipProbe(uint vid : SV_VertexID)
+{
+    float2 p;
+    p.x = (vid == 2) ? 3.0f : -1.0f;
+    p.y = (vid == 1) ? 3.0f : -1.0f;
+    OutV o;
+    o.pos = float4(p, 0.5f, 1.0f);
+    o.uv = float2(0.25f, 0.25f);
+    return o;
+}
+
+float4 PS_MipProbe(OutV i) : SV_TARGET
+{
+    return tex_mip.SampleLevel(samp_pt, i.uv, u_mip_params.x);
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,5 +1278,17 @@ mod tests {
             [rgba[i], rgba[i + 1], rgba[i + 2]]
         };
         assert_ne!(top_left, center);
+    }
+
+    #[test]
+    fn shader_math_and_wave_reference_invariants_hold() {
+        let edges = expected_shader_math_edges();
+        assert_eq!(edges.neg_zero_bits, 0x8000_0000);
+        assert_eq!(edges.ldexp_roundtrip_bits, 123.456f32.to_bits());
+        let (lo, hi) = verify_hdr_aces_edge_cases_cpu().unwrap();
+        assert!((0.0..=1.0).contains(&lo) && (0.0..=1.0).contains(&hi));
+        let (b64, blo, bhi, slo, shi) = expected_wave_subgroup_parity();
+        assert_eq!(b64, ((bhi as u64) << 32) | (blo as u64));
+        assert!(slo > 0 && shi > slo);
     }
 }

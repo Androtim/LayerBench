@@ -25,6 +25,7 @@ pub const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
 pub const INVALID_SOCKET: SOCKET = usize::MAX;
 pub const SOCKET_ERROR: i32 = -1;
 
+pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
 pub const PAGE_READWRITE: u32 = 0x04;
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
@@ -32,6 +33,7 @@ pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 pub const PAGE_GUARD: u32 = 0x100;
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
+pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
 
 pub const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
@@ -41,19 +43,31 @@ pub const EXCEPTION_GUARD_PAGE: u32 = 0x8000_0001;
 
 pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 pub const WAIT_OBJECT_0: u32 = 0;
+pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
 pub const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 
 pub const GENERIC_READ: u32 = 0x8000_0000;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+pub const CREATE_ALWAYS: u32 = 2;
 pub const OPEN_EXISTING: u32 = 3;
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-pub const ERROR_IO_PENDING: u32 = 997;
-pub const ERROR_HANDLE_EOF: u32 = 38;
+pub const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
 pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub const ERROR_PATH_NOT_FOUND: u32 = 3;
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+pub const ERROR_MOD_NOT_FOUND: u32 = 126;
+pub const ERROR_PROC_NOT_FOUND: u32 = 127;
+pub const ERROR_TOO_MANY_POSTS: u32 = 298;
+pub const ERROR_HANDLE_EOF: u32 = 38;
+pub const ERROR_OPERATION_ABORTED: u32 = 995;
+pub const ERROR_IO_PENDING: u32 = 997;
 pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+pub const ERROR_TIMEOUT: u32 = 1460;
 
 pub const COINIT_MULTITHREADED: u32 = 0x0;
 pub const CLSCTX_ALL: u32 = 23;
@@ -64,6 +78,8 @@ pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const CW_USEDEFAULT: i32 = -2147483648;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_SHOW: i32 = 5;
+pub const SW_MINIMIZE: i32 = 6;
+pub const SW_RESTORE: i32 = 9;
 pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
@@ -74,9 +90,11 @@ pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
-pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_USER: u32 = 0x0400;
 
 pub const VK_ESCAPE: usize = 0x1B;
 pub const VK_SPACE: usize = 0x20;
@@ -94,7 +112,12 @@ pub const VK_R: usize = 0x52;
 
 pub const AF_INET: i32 = 2;
 pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
 pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_UDP: i32 = 17;
+pub const FIONBIO: i32 = 0x8004_667Eu32 as i32;
+pub const WSAEWOULDBLOCK: i32 = 10035;
+pub const WSAECONNREFUSED: i32 = 10061;
 pub const DIB_RGB_COLORS: u32 = 0;
 pub const SRCCOPY: u32 = 0x00CC_0020;
 
@@ -211,10 +234,22 @@ impl Default for OVERLAPPED {
     }
 }
 
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct FILETIME {
     pub dwLowDateTime: u32,
     pub dwHighDateTime: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct WIN32_FILE_ATTRIBUTE_DATA {
+    pub dwFileAttributes: u32,
+    pub ftCreationTime: FILETIME,
+    pub ftLastAccessTime: FILETIME,
+    pub ftLastWriteTime: FILETIME,
+    pub nFileSizeHigh: u32,
+    pub nFileSizeLow: u32,
 }
 
 #[repr(C)]
@@ -251,6 +286,16 @@ pub struct RECT {
 pub struct POINT {
     pub x: i32,
     pub y: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct MINMAXINFO {
+    pub ptReserved: POINT,
+    pub ptMaxSize: POINT,
+    pub ptMaxPosition: POINT,
+    pub ptMinTrackSize: POINT,
+    pub ptMaxTrackSize: POINT,
 }
 
 #[repr(C)]
@@ -341,6 +386,35 @@ pub struct XINPUT_GAMEPAD {
 pub struct XINPUT_STATE {
     pub dwPacketNumber: u32,
     pub Gamepad: XINPUT_GAMEPAD,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct XINPUT_VIBRATION {
+    pub wLeftMotorSpeed: u16,
+    pub wRightMotorSpeed: u16,
+}
+
+#[repr(C)]
+pub struct FD_SET {
+    pub fd_count: u32,
+    pub fd_array: [SOCKET; 64],
+}
+
+impl Default for FD_SET {
+    fn default() -> Self {
+        Self {
+            fd_count: 0,
+            fd_array: [0; 64],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct TIMEVAL {
+    pub tv_sec: i32,
+    pub tv_usec: i32,
 }
 
 #[repr(C)]
@@ -508,6 +582,69 @@ unsafe extern "system" {
     pub fn FindFirstFileW(lpFileName: *const u16, lpFindFileData: *mut WIN32_FIND_DATAW) -> HANDLE;
     pub fn FindNextFileW(hFindFile: HANDLE, lpFindFileData: *mut WIN32_FIND_DATAW) -> BOOL;
     pub fn FindClose(hFindFile: HANDLE) -> BOOL;
+    pub fn WaitForMultipleObjects(
+        nCount: u32,
+        lpHandles: *const HANDLE,
+        bWaitAll: BOOL,
+        dwMilliseconds: u32,
+    ) -> u32;
+    pub fn CreateSemaphoreW(
+        lpSemaphoreAttributes: *mut c_void,
+        lInitialCount: i32,
+        lMaximumCount: i32,
+        lpName: *const u16,
+    ) -> HANDLE;
+    pub fn ReleaseSemaphore(
+        hSemaphore: HANDLE,
+        lReleaseCount: i32,
+        lpPreviousCount: *mut i32,
+    ) -> BOOL;
+    pub fn SetEvent(hEvent: HANDLE) -> BOOL;
+    pub fn ResetEvent(hEvent: HANDLE) -> BOOL;
+    pub fn SwitchToThread() -> BOOL;
+    pub fn HeapCreate(flOptions: u32, dwInitialSize: usize, dwMaximumSize: usize) -> HANDLE;
+    pub fn HeapDestroy(hHeap: HANDLE) -> BOOL;
+    pub fn HeapAlloc(hHeap: HANDLE, dwFlags: u32, dwBytes: usize) -> *mut c_void;
+    pub fn HeapReAlloc(
+        hHeap: HANDLE,
+        dwFlags: u32,
+        lpMem: *mut c_void,
+        dwBytes: usize,
+    ) -> *mut c_void;
+    pub fn HeapFree(hHeap: HANDLE, dwFlags: u32, lpMem: *mut c_void) -> BOOL;
+    pub fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: *const c_void,
+        nNumberOfBytesToWrite: u32,
+        lpNumberOfBytesWritten: *mut u32,
+        lpOverlapped: *mut OVERLAPPED,
+    ) -> BOOL;
+    pub fn DeleteFileW(lpFileName: *const u16) -> BOOL;
+    pub fn CreateDirectoryW(lpPathName: *const u16, lpSecurityAttributes: *mut c_void) -> BOOL;
+    pub fn RemoveDirectoryW(lpPathName: *const u16) -> BOOL;
+    pub fn GetFileAttributesExW(
+        lpFileName: *const u16,
+        fInfoLevelId: u32,
+        lpFileInformation: *mut c_void,
+    ) -> BOOL;
+    pub fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *mut i64) -> BOOL;
+    pub fn GetOverlappedResult(
+        hFile: HANDLE,
+        lpOverlapped: *mut OVERLAPPED,
+        lpNumberOfBytesTransferred: *mut u32,
+        bWait: BOOL,
+    ) -> BOOL;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn CreateNamedPipeW(
+        lpName: *const u16,
+        dwOpenMode: u32,
+        dwPipeMode: u32,
+        nMaxInstances: u32,
+        nOutBufferSize: u32,
+        nInBufferSize: u32,
+        nDefaultTimeOut: u32,
+        lpSecurityAttributes: *mut c_void,
+    ) -> HANDLE;
 }
 
 #[link(name = "bcrypt")]
@@ -584,6 +721,8 @@ unsafe extern "system" {
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
+    pub fn IsIconic(hWnd: HWND) -> BOOL;
+    pub fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
 }
 
 #[link(name = "gdi32")]
@@ -618,6 +757,31 @@ unsafe extern "system" {
     pub fn getsockname(s: SOCKET, name: *mut SOCKADDR_IN, namelen: *mut i32) -> i32;
     pub fn send(s: SOCKET, buf: *const u8, len: i32, flags: i32) -> i32;
     pub fn recv(s: SOCKET, buf: *mut u8, len: i32, flags: i32) -> i32;
+    pub fn WSAGetLastError() -> i32;
+    pub fn ioctlsocket(s: SOCKET, cmd: i32, argp: *mut u32) -> i32;
+    pub fn sendto(
+        s: SOCKET,
+        buf: *const u8,
+        len: i32,
+        flags: i32,
+        to: *const SOCKADDR_IN,
+        tolen: i32,
+    ) -> i32;
+    pub fn recvfrom(
+        s: SOCKET,
+        buf: *mut u8,
+        len: i32,
+        flags: i32,
+        from: *mut SOCKADDR_IN,
+        fromlen: *mut i32,
+    ) -> i32;
+    pub fn select(
+        nfds: i32,
+        readfds: *mut FD_SET,
+        writefds: *mut FD_SET,
+        exceptfds: *mut FD_SET,
+        timeout: *const TIMEVAL,
+    ) -> i32;
 }
 
 /// Encodes a Rust string slice into null-terminated UTF-16.
@@ -707,6 +871,10 @@ pub fn resolve_rtl_lookup_function_entry() -> Option<RtlLookupFunctionEntryFn> {
 }
 
 pub type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+pub type XInputSetStateFn = unsafe extern "system" fn(u32, *const XINPUT_VIBRATION) -> u32;
+pub type CancelIoExFn = unsafe extern "system" fn(HANDLE, *mut OVERLAPPED) -> BOOL;
+pub type GetLogicalProcessorInformationExFn =
+    unsafe extern "system" fn(u32, *mut c_void, *mut u32) -> BOOL;
 
 pub fn load_xinput_get_state() -> Option<(&'static str, XInputGetStateFn)> {
     for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
@@ -720,6 +888,34 @@ pub fn load_xinput_get_state() -> Option<(&'static str, XInputGetStateFn)> {
         }
     }
     None
+}
+
+pub fn load_xinput_set_state() -> Option<(&'static str, XInputSetStateFn)> {
+    for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
+        unsafe {
+            if let Some(p) = resolve_proc(dll, b"XInputSetState\0") {
+                return Some((
+                    dll,
+                    std::mem::transmute::<*const c_void, XInputSetStateFn>(p),
+                ));
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_cancel_io_ex() -> Option<CancelIoExFn> {
+    unsafe {
+        resolve_proc("kernel32.dll", b"CancelIoEx\0")
+            .map(|p| std::mem::transmute::<*const c_void, CancelIoExFn>(p))
+    }
+}
+
+pub fn resolve_get_logical_processor_info_ex() -> Option<GetLogicalProcessorInformationExFn> {
+    unsafe {
+        resolve_proc("kernel32.dll", b"GetLogicalProcessorInformationEx\0")
+            .map(|p| std::mem::transmute::<*const c_void, GetLogicalProcessorInformationExFn>(p))
+    }
 }
 
 /// High-resolution monotonic timestamp helper using `QueryPerformanceCounter`.
