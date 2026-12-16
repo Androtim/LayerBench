@@ -510,10 +510,10 @@ mod tests {
 
         let inv = vp.inverse();
         let prod = vp.mul_mat4(inv);
-        for c in 0..4 {
-            for r in 0..4 {
+        for (c, col) in prod.cols.iter().enumerate() {
+            for (r, &val) in col.iter().enumerate() {
                 let want = if c == r { 1.0 } else { 0.0 };
-                assert!((prod.cols[c][r] - want).abs() < 1e-4);
+                assert!((val - want).abs() < 1e-4);
             }
         }
     }
