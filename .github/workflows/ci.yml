@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-linux:
+    name: Linux Portable Check & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  check-windows:
+    name: Windows Build, Tests & Package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Package release archive
+        run: cargo run --package xtask -- package
+      - name: Verify package outputs
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist\LayerBench-v*-windows-x86_64.zip)) { throw "Missing release zip" }
+          if (-not (Test-Path dist\SHA256SUMS.txt)) { throw "Missing SHA256SUMS.txt" }
+          Get-Content dist\SHA256SUMS.txt

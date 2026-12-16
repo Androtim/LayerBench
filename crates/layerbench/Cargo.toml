@@ -1,0 +1,18 @@
+[package]
+name = "layerbench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Standalone 64-bit interactive 3D conformance and edge-case workload"
+
+[lib]
+name = "layerbench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "LayerBench"
+path = "src/main.rs"
+
+[dependencies]

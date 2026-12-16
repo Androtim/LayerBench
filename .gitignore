@@ -1,0 +1,9 @@
+/target/
+/dist/
+/reports/
+/assets/*.pak
+*.exe
+*.pdb
+*.dbg
+.DS_Store
+Thumbs.db
