@@ -630,6 +630,107 @@ pub fn verify_ring_buffer_wrap_cycles(cycles: usize) -> Result<usize, String> {
     Ok(total_pushed)
 }
 
+/// Real-time 48 kHz spatial audio thread supporting live `0 / 4 / 16 / 32` voice changes.
+pub struct LiveSpatialAudioHandle {
+    target_voices: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveSpatialAudioHandle {
+    pub fn start(pak: &AssetPack, initial_voices: u32) -> Result<Self, String> {
+        let (_, pad) = decode_audio_stem_f32(pak.get_entry_bytes("audio/pad_48k.stem")?)?;
+        let (_, chime) = decode_audio_stem_f32(pak.get_entry_bytes("audio/chime_48k.stem")?)?;
+        let (_, breeze) = decode_audio_stem_f32(pak.get_entry_bytes("audio/breeze_48k.stem")?)?;
+
+        let target_voices = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(initial_voices));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tv = std::sync::Arc::clone(&target_voices);
+        let st = std::sync::Arc::clone(&stop);
+
+        let join = std::thread::spawn(move || {
+            let stems = [pad, chime, breeze];
+            let mut voices: Vec<(usize, f64, f32, f32, f32)> = Vec::new();
+            let mut reverb = SchroederReverb::new();
+            let mut frame_cursor = 0usize;
+            let dt = 1.0f32 / AUDIO_SAMPLE_RATE as f32;
+            let mut quantum = vec![0.0f32; AUDIO_QUANTUM_FRAMES * AUDIO_CHANNELS];
+
+            while !st.load(std::sync::atomic::Ordering::Acquire) {
+                let want = (tv.load(std::sync::atomic::Ordering::Acquire) as usize).min(32);
+                if want == 0 {
+                    voices.clear();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                while voices.len() < want {
+                    let i = voices.len();
+                    voices.push((
+                        i % stems.len(),
+                        0.0,
+                        0.28 / ((want as f32).sqrt().max(1.0)),
+                        2.5 + ((i % 6) as f32) * 0.65,
+                        0.6 + ((i % 5) as f32) * 0.45,
+                    ));
+                }
+                voices.truncate(want);
+
+                for f in 0..AUDIO_QUANTUM_FRAMES {
+                    let t = frame_cursor as f32 * dt;
+                    let mut mix_l = 0.0f32;
+                    let mut mix_r = 0.0f32;
+                    for (idx, (stem_i, phase, gain, rad, spd)) in voices.iter_mut().enumerate() {
+                        let stem = &stems[*stem_i];
+                        let ang = t * *spd + (idx as f32) * 0.41;
+                        let px = ang.cos() * *rad;
+                        let pz = ang.sin() * *rad;
+                        let dist = (px * px + 0.25 + pz * pz).sqrt().max(0.5);
+                        let pan = (px / dist).clamp(-1.0, 1.0);
+                        let theta = (pan * 0.5 + 0.5) * std::f32::consts::FRAC_PI_2;
+                        let i0 = (*phase as usize) % stem.len();
+                        let raw = stem[i0] * *gain;
+                        *phase = (*phase + 1.01) % (stem.len() as f64);
+                        let atten = 1.0 / (1.0 + 0.14 * dist * dist);
+                        mix_l += raw * theta.cos() * atten;
+                        mix_r += raw * theta.sin() * atten;
+                    }
+                    let (rl, rr) = reverb.process_stereo(mix_l, mix_r);
+                    quantum[f * 2] = (mix_l * 0.78 + rl * 0.22).tanh();
+                    quantum[f * 2 + 1] = (mix_r * 0.78 + rr * 0.22).tanh();
+                    frame_cursor = frame_cursor.wrapping_add(1);
+                }
+                std::hint::black_box(&quantum);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+
+        Ok(Self {
+            target_voices,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    pub fn set_voices(&self, count: u32) {
+        self.target_voices
+            .store(count.min(32), std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn active_voices(&self) -> u32 {
+        self.target_voices
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for LiveSpatialAudioHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

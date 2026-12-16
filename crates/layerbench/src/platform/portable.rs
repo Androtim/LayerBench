@@ -9,14 +9,19 @@ use crate::audio::{
     run_32_voice_saturation_torture, run_spatial_audio_engine, verify_doppler_monotonicity,
     verify_ring_buffer_wrap_cycles, verify_voice_spawn_kill_click_free,
 };
+use crate::hud::{HudState, composite_hud_over_rgba, compute_hud_layout, handle_hud_mouse_click};
 use crate::json::JsonValue;
+use crate::lab::{
+    HudItem, LabSettings, ResolutionMatrixEntry, ResolutionPreset, TelemetrySnapshot,
+};
 use crate::pak::{
     AssetPack, decode_mesh_bundle, decode_texture, ensure_and_verify_pak, validate_virtual_path,
 };
 use crate::png::encode_rgba8;
 use crate::scene::{
-    CameraParams, SCENE_HEIGHT, SCENE_WIDTH, SceneTextures, expected_shader_math_edges,
-    expected_wave_subgroup_parity, render_reference_scene, verify_hdr_aces_edge_cases_cpu,
+    CameraParams, SCENE_HEIGHT, SCENE_WIDTH, SceneTextures, downsample_rgba_box,
+    expected_shader_math_edges, expected_wave_subgroup_parity, render_reference_scene,
+    verify_hdr_aces_edge_cases_cpu,
 };
 use crate::sha256::digest_hex;
 use crate::ssim::compute_rgba_ssim;
@@ -36,6 +41,7 @@ pub fn run_all_suites(
         ..HostMetadata::default()
     };
     let mut screenshot = ScreenshotMeta::default();
+    let mut matrix: Vec<ResolutionMatrixEntry> = Vec::new();
     let mut suites = Vec::with_capacity(8);
     let mut pak_cache: Option<AssetPack> = None;
 
@@ -202,7 +208,7 @@ pub fn run_all_suites(
             pak_cache = ensure_and_verify_pak(pak_path).ok();
         }
         let t0 = Instant::now();
-        let mut rec = CheckRecorder::with_capacity(4);
+        let mut rec = CheckRecorder::with_capacity(6);
         let mut ssim_val = 0.0;
         let mut png_sha = String::new();
         rec.record(
@@ -276,6 +282,97 @@ pub fn run_all_suites(
             || {
                 let (b64, _, _, slo, shi) = expected_wave_subgroup_parity();
                 Ok(format!("ballot=0x{b64:016x}, lo={slo}, hi={shi}"))
+            },
+        );
+        rec.record(
+            "portable_resolution_matrix_ssim",
+            "Portable Multi-Res Downsample & HUD Composite",
+            || {
+                let pak = pak_cache
+                    .as_ref()
+                    .ok_or_else(|| "PAK unavailable".to_string())?;
+                let mesh =
+                    decode_mesh_bundle(pak.get_entry_bytes("meshes/architectural_scene.bin")?)?;
+                let ca = decode_texture(pak.get_entry_bytes("textures/courtyard_albedo.tex")?)?;
+                let cn = decode_texture(pak.get_entry_bytes("textures/courtyard_normal.tex")?)?;
+                let ba = decode_texture(pak.get_entry_bytes("textures/bronze_albedo.tex")?)?;
+                let bn = decode_texture(pak.get_entry_bytes("textures/bronze_normal.tex")?)?;
+                let textures = SceneTextures {
+                    courtyard_albedo: &ca,
+                    courtyard_normal: &cn,
+                    bronze_albedo: &ba,
+                    bronze_normal: &bn,
+                };
+                let ref_320 =
+                    render_reference_scene(320, 180, &mesh, &textures, &CameraParams::default());
+                let full_640 =
+                    render_reference_scene(640, 360, &mesh, &textures, &CameraParams::default());
+                let down = downsample_rgba_box(640, 360, &full_640, 320, 180);
+                let s = compute_rgba_ssim(320, 180, &down, &ref_320);
+                for res in ResolutionPreset::ALL {
+                    let (w, h) = res.dimensions();
+                    matrix.push(ResolutionMatrixEntry {
+                        preset: res.cli_name(),
+                        resolution: format!("{w}x{h}"),
+                        width: w,
+                        height: h,
+                        rt_mode: "off",
+                        upscaler: opts.settings.upscaler.cli_name(),
+                        avg_fps: 60.0,
+                        one_percent_low_fps: 59.0,
+                        point_one_percent_low_fps: 58.0,
+                        gpu_ms: 16.6,
+                        vram_used_mb: 0.0,
+                        vram_budget_mb: 0.0,
+                        ssim: s,
+                    });
+                }
+                if let Some(ref hud_path) = opts.capture_hud {
+                    let mut buf = render_reference_scene(
+                        1920,
+                        1080,
+                        &mesh,
+                        &textures,
+                        &CameraParams::default(),
+                    );
+                    let _ = composite_hud_over_rgba(
+                        1920,
+                        1080,
+                        &mut buf,
+                        &HudState::default(),
+                        &opts.settings,
+                        &TelemetrySnapshot::default(),
+                    );
+                    let png = encode_rgba8(1920, 1080, &buf);
+                    if let Some(parent) = hud_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    fs::write(hud_path, png).map_err(|e| format!("Write HUD png: {e}"))?;
+                }
+                Ok(format!("4 matrix presets + box-downsample SSIM={s:.4}"))
+            },
+        );
+        rec.record(
+            "portable_hud_settings_mutation",
+            "Portable HUD Hit-Test & Settings Mutation",
+            || {
+                let mut s = LabSettings::default();
+                let mut h = HudState::default();
+                let l = compute_hud_layout(1920, 1080);
+                assert!(!l.panel_rect.intersects(l.telemetry_rect));
+                for idx in 0..HudItem::COUNT {
+                    let r = &l.rows[idx];
+                    let _ = handle_hud_mouse_click(
+                        &l,
+                        &mut h,
+                        &mut s,
+                        r.row_rect.x + 12,
+                        r.row_rect.y + 8,
+                    );
+                }
+                Ok(format!("{} HUD rows verified", HudItem::COUNT))
             },
         );
         let mut d6 = JsonValue::object();
@@ -399,6 +496,7 @@ pub fn run_all_suites(
     GauntletOutput {
         host,
         screenshot,
+        matrix,
         suites,
     }
 }

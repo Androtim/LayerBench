@@ -3,35 +3,50 @@
 //! XInput 4-slot GetState/SetState, Winsock2 TCP/UDP/non-blocking, closed-loop 60 FPS pacer,
 //! and live `--interactive` 3D window.
 
-use super::d3d12_scene::D3d12SceneRenderer;
+use super::d3d12_v3::D3d12LabRenderer;
 use super::ffi::{
     AF_INET, AdjustWindowRectEx, BITMAPINFO, BITMAPINFOHEADER, BeginPaint,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CW_USEDEFAULT, CloseHandle, CreateWaitableTimerExW,
     CreateWindowExW, DIB_RGB_COLORS, DefWindowProcW, DestroyWindow, DispatchMessageW,
     ERROR_DEVICE_NOT_CONNECTED, EndPaint, FD_SET, FIONBIO, GetAsyncKeyState, GetClientRect, GetDC,
-    GetModuleHandleW, HWND, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, IsIconic, LPARAM, LRESULT,
-    LoadCursorW, MINMAXINFO, MSG, PAINTSTRUCT, PM_REMOVE, PeekMessageW, PostQuitMessage, QpcClock,
-    RECT, RegisterClassExW, ReleaseDC, SOCK_DGRAM, SOCK_STREAM, SOCKADDR_IN, SOCKET, SOCKET_ERROR,
-    SRCCOPY, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SendMessageW, SetWaitableTimer, SetWindowPos, SetWindowTextW, ShowWindow, Sleep,
-    StretchDIBits, TIMER_ALL_ACCESS, TIMEVAL, TranslateMessage, UnregisterClassW, VK_A, VK_D,
-    VK_DOWN, VK_E, VK_ESCAPE, VK_LEFT, VK_Q, VK_R, VK_RIGHT, VK_S, VK_SPACE, VK_UP, VK_W, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_USER,
-    WNDCLASSEXW, WPARAM, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WSACleanup, WSADATA, WSAEWOULDBLOCK,
-    WSAGetLastError, WSAStartup, WaitForSingleObject, XINPUT_STATE, XINPUT_VIBRATION, accept, bind,
-    closesocket, connect, getsockname, ioctlsocket, listen, load_xinput_get_state,
-    load_xinput_set_state, recv, recvfrom, select, send, sendto, socket, to_wide,
+    GetModuleHandleW, GetSystemMetrics, HWND, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, IsIconic,
+    LPARAM, LRESULT, LoadCursorW, MINMAXINFO, MSG, PAINTSTRUCT, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, QpcClock, RECT, RegisterClassExW, ReleaseDC, SM_CXSCREEN, SM_CYSCREEN,
+    SOCK_DGRAM, SOCK_STREAM, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SPI_GETWORKAREA, SRCCOPY,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetWaitableTimer, SetWindowPos, SetWindowTextW, ShowWindow, Sleep, StretchDIBits,
+    SystemParametersInfoW, TIMER_ALL_ACCESS, TIMEVAL, TranslateMessage, UnregisterClassW, VK_1,
+    VK_2, VK_3, VK_4, VK_A, VK_D, VK_DOWN, VK_E, VK_ESCAPE, VK_F1, VK_LEFT, VK_Q, VK_R, VK_RETURN,
+    VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP, VK_W, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_USER, WNDCLASSEXW, WPARAM, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE, WSACleanup, WSADATA, WSAEWOULDBLOCK, WSAGetLastError, WSAStartup,
+    WaitForSingleObject, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
+    XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
+    XINPUT_GAMEPAD_DPAD_UP, XINPUT_STATE, XINPUT_VIBRATION, accept, bind, closesocket, connect,
+    getsockname, ioctlsocket, listen, load_xinput_get_state, load_xinput_set_state, recv, recvfrom,
+    select, send, sendto, socket, to_wide,
 };
-use super::{sync, veh};
-use crate::audio::run_spatial_audio_engine;
+use super::{veh, vfs};
+use crate::audio::LiveSpatialAudioHandle;
+use crate::hud::{
+    HudState, composite_hud_over_rgba, compute_hud_layout, handle_hud_mouse_click,
+    handle_hud_mouse_move, render_hud_overlay_rgba,
+};
 use crate::json::JsonValue;
+use crate::lab::{
+    BurstStatusSnapshot, HudAction, HudItem, LabSettings, LiveCpuWorkerPool, ResolutionPreset,
+    TelemetrySnapshot, compute_fps_percentiles,
+};
 use crate::math::Mat4;
 use crate::pak::{decode_mesh_bundle, decode_texture, ensure_and_verify_pak};
 use crate::platform::{CheckRecorder, SuiteResult};
 use crate::scene::{CameraParams, SceneTextures, build_frame_constants, render_reference_scene};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 static PROBE_LAST_W: AtomicU32 = AtomicU32::new(0);
 static PROBE_LAST_H: AtomicU32 = AtomicU32::new(0);
@@ -161,10 +176,10 @@ impl Drop for WsaGuard {
     }
 }
 
-pub fn run_suite(torture: bool) -> SuiteResult {
+pub fn run_suite(pak_path: &Path, torture: bool) -> SuiteResult {
     let clock = QpcClock::new();
     let t0 = clock.now_ticks();
-    let mut rec = CheckRecorder::with_capacity(9);
+    let mut rec = CheckRecorder::with_capacity(11);
 
     // Hold a probe window across checks 1..3 cleanly
     let win_opt = ProbeWindow::create(1280, 720);
@@ -383,6 +398,104 @@ pub fn run_suite(torture: bool) -> SuiteResult {
                 pacer.one_pct_low_fps,
                 pacer.point_one_pct_low_fps,
                 pacer.jitter_pct
+            ))
+        },
+    );
+
+    // 10. Live Stress-Lab settings mutation storm (720p..4K resize, VRAM pressure, CPU pool, Auto-DRS)
+    rec.record(
+        "live_settings_mutation_storm",
+        "Live Settings Mutation (720p..4K, VRAM, CPU, Auto-DRS)",
+        || {
+            let pak = ensure_and_verify_pak(pak_path)?;
+            let mut r = D3d12LabRenderer::new_offscreen(&pak, 1280, 720)?;
+            let mut s = LabSettings {
+                rt_supported: r.rt_supported(),
+                rt_tier: r.rt_tier(),
+                ..Default::default()
+            };
+
+            for res in ResolutionPreset::ALL {
+                let (w, h) = res.dimensions();
+                r.resize_offscreen(w, h)?;
+                s.resolution = res;
+                let _ = r.render_offscreen_frame(&CameraParams::default(), &s, None, false)?;
+            }
+
+            let injected = r.set_vram_pressure_mb(256);
+            let released = r.set_vram_pressure_mb(0);
+            if injected < 256 || released != 0 {
+                return Err(format!(
+                    "VRAM pressure inject/release mismatch: in={injected}, out={released}"
+                ));
+            }
+
+            let mut pool = LiveCpuWorkerPool::new(2);
+            pool.set_worker_count(6);
+            let live_audio = LiveSpatialAudioHandle::start(&pak, 4)?;
+            live_audio.set_voices(16);
+            live_audio.set_voices(0);
+            pool.set_worker_count(1);
+
+            s.auto_drs = true;
+            s.update_auto_drs(22.0);
+            let down = s.effective_scale_pct();
+            s.update_auto_drs(5.0);
+            s.update_auto_drs(5.0);
+            let up = s.effective_scale_pct();
+            if down >= 100 || up <= down {
+                return Err(format!(
+                    "Auto-DRS failed to adapt cleanly: {down}% -> {up}%"
+                ));
+            }
+            if r.device_removed_reason() != 0 {
+                return Err("Device removed during live mutation storm".to_string());
+            }
+            Ok(format!(
+                "720p..4K resize OK, VRAM +{injected}->0 MiB, DRS {down}%->{up}%, CPU/Audio live OK"
+            ))
+        },
+    );
+
+    // 11. Interactive HUD layout, hit-testing & navigation check across all 4 resolutions
+    rec.record(
+        "interactive_hud_navigation_hit_test",
+        "HUD Layout, Mouse Hit-Test & Nav (720p..4K)",
+        || {
+            let mut settings = LabSettings::default();
+            let mut hud = HudState::default();
+            for res in ResolutionPreset::ALL {
+                let (w, h) = res.dimensions();
+                let layout = compute_hud_layout(w, h);
+                if layout.panel_rect.intersects(layout.telemetry_rect) {
+                    return Err(format!("HUD panels overlapped at {w}x{h}"));
+                }
+                for pair in layout.rows.windows(2) {
+                    if pair[0].row_rect.intersects(pair[1].row_rect) {
+                        return Err(format!("HUD rows overlapped at {w}x{h}"));
+                    }
+                }
+            }
+            let layout_1080 = compute_hud_layout(1920, 1080);
+            for idx in 0..HudItem::COUNT {
+                let row = &layout_1080.rows[idx];
+                let cx = if row.inc_rect.w > 0 {
+                    row.inc_rect.x + row.inc_rect.w / 2
+                } else {
+                    row.row_rect.x + 24
+                };
+                let cy = row.row_rect.y + row.row_rect.h / 2;
+                let (consumed, _) =
+                    handle_hud_mouse_click(&layout_1080, &mut hud, &mut settings, cx, cy);
+                if !consumed {
+                    return Err(format!("HUD row {idx} click was not consumed"));
+                }
+            }
+            hud.move_selection(1);
+            hud.move_selection(-1);
+            Ok(format!(
+                "{} HUD rows hit-tested across 720p/1080p/1440p/4K (0 overlaps)",
+                HudItem::COUNT
             ))
         },
     );
@@ -748,14 +861,44 @@ fn run_closed_loop_pacer(clock: &QpcClock, frames: usize) -> PacerMetrics {
 }
 
 // ============================================================================
-// Interactive Live 3D Window (`LayerBench.exe --interactive`)
+// Interactive Live 3D Stress-Lab Window (`LayerBench.exe --interactive`)
 // ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum PendingKeyEvent {
+    ToggleHud,
+    MoveSel(i32),
+    StepSel(i32),
+    ActivateSel,
+    SetRes(ResolutionPreset),
+}
 
 static INTERACTIVE_RUNNING: AtomicBool = AtomicBool::new(true);
 static INTERACTIVE_PAUSED: AtomicBool = AtomicBool::new(false);
 static INTERACTIVE_BURST_REQ: AtomicBool = AtomicBool::new(false);
-static INTERACTIVE_W: AtomicU32 = AtomicU32::new(1280);
-static INTERACTIVE_H: AtomicU32 = AtomicU32::new(720);
+static INTERACTIVE_RMB_DOWN: AtomicBool = AtomicBool::new(false);
+static INTERACTIVE_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
+static INTERACTIVE_SWAP_W: AtomicU32 = AtomicU32::new(1280);
+static INTERACTIVE_SWAP_H: AtomicU32 = AtomicU32::new(720);
+static INTERACTIVE_MOUSE_X: AtomicI32 = AtomicI32::new(0);
+static INTERACTIVE_MOUSE_Y: AtomicI32 = AtomicI32::new(0);
+
+static INTERACTIVE_EVENTS: Mutex<VecDeque<InteractiveInputEvent>> = Mutex::new(VecDeque::new());
+
+#[derive(Clone, Copy, Debug)]
+enum InteractiveInputEvent {
+    Key(PendingKeyEvent),
+    MouseClick(i32, i32),
+    MouseMove(i32, i32),
+}
+
+fn push_input_event(ev: InteractiveInputEvent) {
+    if let Ok(mut q) = INTERACTIVE_EVENTS.lock()
+        && q.len() < 128
+    {
+        q.push_back(ev);
+    }
+}
 
 unsafe extern "system" fn interactive_wnd_proc(
     hwnd: HWND,
@@ -764,19 +907,86 @@ unsafe extern "system" fn interactive_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_GETMINMAXINFO => {
+            if lparam != 0 {
+                let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+                mmi.ptMaxTrackSize.x = 4096;
+                mmi.ptMaxTrackSize.y = 4096;
+            }
+            0
+        }
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as u32;
             let h = ((lparam >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 {
-                INTERACTIVE_W.store(w, Ordering::SeqCst);
-                INTERACTIVE_H.store(h, Ordering::SeqCst);
+                INTERACTIVE_SWAP_W.store(w, Ordering::SeqCst);
+                INTERACTIVE_SWAP_H.store(h, Ordering::SeqCst);
             }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let mx = (lparam & 0xFFFF) as i16 as i32;
+            let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            INTERACTIVE_MOUSE_X.store(mx, Ordering::Relaxed);
+            INTERACTIVE_MOUSE_Y.store(my, Ordering::Relaxed);
+            push_input_event(InteractiveInputEvent::MouseMove(mx, my));
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let mx = (lparam & 0xFFFF) as i16 as i32;
+            let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            push_input_event(InteractiveInputEvent::MouseClick(mx, my));
+            0
+        }
+        WM_RBUTTONDOWN => {
+            INTERACTIVE_RMB_DOWN.store(true, Ordering::SeqCst);
+            let mx = (lparam & 0xFFFF) as i16 as i32;
+            let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            INTERACTIVE_MOUSE_X.store(mx, Ordering::Relaxed);
+            INTERACTIVE_MOUSE_Y.store(my, Ordering::Relaxed);
+            0
+        }
+        WM_RBUTTONUP => {
+            INTERACTIVE_RMB_DOWN.store(false, Ordering::SeqCst);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            INTERACTIVE_WHEEL_DELTA.fetch_add(delta, Ordering::SeqCst);
             0
         }
         WM_KEYDOWN => {
             let repeated = (lparam & (1 << 30)) != 0;
-            if !repeated {
-                if wparam == VK_SPACE {
+            if wparam == VK_UP {
+                push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::MoveSel(-1)));
+            } else if wparam == VK_DOWN {
+                push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::MoveSel(1)));
+            } else if wparam == VK_LEFT {
+                push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::StepSel(-1)));
+            } else if wparam == VK_RIGHT {
+                push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::StepSel(1)));
+            } else if !repeated {
+                if wparam == VK_TAB || wparam == VK_F1 {
+                    push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::ToggleHud));
+                } else if wparam == VK_RETURN {
+                    push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::ActivateSel));
+                } else if wparam == VK_1 {
+                    push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::SetRes(
+                        ResolutionPreset::Res720p,
+                    )));
+                } else if wparam == VK_2 {
+                    push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::SetRes(
+                        ResolutionPreset::Res1080p,
+                    )));
+                } else if wparam == VK_3 {
+                    push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::SetRes(
+                        ResolutionPreset::Res1440p,
+                    )));
+                } else if wparam == VK_4 {
+                    push_input_event(InteractiveInputEvent::Key(PendingKeyEvent::SetRes(
+                        ResolutionPreset::Res4k,
+                    )));
+                } else if wparam == VK_SPACE {
                     let prev = INTERACTIVE_PAUSED.load(Ordering::SeqCst);
                     INTERACTIVE_PAUSED.store(!prev, Ordering::SeqCst);
                 } else if wparam == VK_R {
@@ -805,17 +1015,53 @@ unsafe extern "system" fn interactive_wnd_proc(
     }
 }
 
-pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
+fn desktop_work_area() -> (u32, u32) {
+    let mut rc = RECT::default();
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as *mut _, 0) };
+    if ok != 0 && rc.right > rc.left && rc.bottom > rc.top {
+        return ((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32);
+    }
+    let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1280) as u32;
+    let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(720) as u32;
+    (sx, sy)
+}
+
+fn fitted_window_client_size(target_w: u32, target_h: u32) -> (u32, u32) {
+    let (work_w, work_h) = desktop_work_area();
+    let max_cw = work_w.saturating_sub(48).max(640);
+    let max_ch = work_h.saturating_sub(72).max(360);
+    if target_w <= max_cw && target_h <= max_ch {
+        return (target_w, target_h);
+    }
+    let scale_w = max_cw as f64 / target_w as f64;
+    let scale_h = max_ch as f64 / target_h as f64;
+    let scale = scale_w.min(scale_h);
+    (
+        ((target_w as f64 * scale).round() as u32).max(640),
+        ((target_h as f64 * scale).round() as u32).max(360),
+    )
+}
+
+pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Result<(), String> {
     let pak = ensure_and_verify_pak(pak_path)?;
+    let mut settings = initial_settings.clone();
+    let (init_rw, init_rh) = settings.resolution.dimensions();
+    let (init_sw, init_sh) = fitted_window_client_size(init_rw, init_rh);
+
     INTERACTIVE_RUNNING.store(true, Ordering::SeqCst);
     INTERACTIVE_PAUSED.store(false, Ordering::SeqCst);
     INTERACTIVE_BURST_REQ.store(false, Ordering::SeqCst);
-    INTERACTIVE_W.store(1280, Ordering::SeqCst);
-    INTERACTIVE_H.store(720, Ordering::SeqCst);
+    INTERACTIVE_RMB_DOWN.store(false, Ordering::SeqCst);
+    INTERACTIVE_WHEEL_DELTA.store(0, Ordering::SeqCst);
+    INTERACTIVE_SWAP_W.store(init_sw, Ordering::SeqCst);
+    INTERACTIVE_SWAP_H.store(init_sh, Ordering::SeqCst);
+    if let Ok(mut q) = INTERACTIVE_EVENTS.lock() {
+        q.clear();
+    }
 
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
     let class_name = to_wide("LayerBenchInteractiveWndClass");
-    let init_title = to_wide("LayerBench Interactive 3D | Initializing...");
+    let init_title = to_wide("LayerBench v0.3.0 Stress Lab | Initializing...");
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: super::ffi::CS_OWNDC,
@@ -834,7 +1080,7 @@ pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
         return Err("RegisterClassExW failed".to_string());
     }
 
-    let (ow, oh) = adjust_window_outer_size(1280, 720);
+    let (ow, oh) = adjust_window_outer_size(init_sw as i32, init_sh as i32);
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -857,7 +1103,17 @@ pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
     }
     unsafe { ShowWindow(hwnd, SW_SHOW) };
 
-    let mut d3d_renderer = D3d12SceneRenderer::new_for_hwnd(&pak, hwnd, 1280, 720).ok();
+    let mut d3d_renderer =
+        D3d12LabRenderer::new_for_hwnd(&pak, hwnd, init_rw, init_rh, init_sw, init_sh).ok();
+    if let Some(ref mut r) = d3d_renderer {
+        settings.rt_supported = r.rt_supported();
+        settings.rt_tier = r.rt_tier();
+        settings.sanitize();
+        if settings.vram_pressure_mb > 0 {
+            settings.vram_pressure_mb = r.set_vram_pressure_mb(settings.vram_pressure_mb);
+        }
+    }
+
     let fallback_assets = if d3d_renderer.is_none() {
         Some((
             decode_mesh_bundle(pak.get_entry_bytes("meshes/architectural_scene.bin")?)?,
@@ -870,21 +1126,60 @@ pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
         None
     };
 
+    let mut worker_pool = LiveCpuWorkerPool::new(settings.cpu_workers as usize);
+    let audio_handle = LiveSpatialAudioHandle::start(&pak, settings.audio_voices).ok();
+
     let xinput = load_xinput_get_state();
     let clock = QpcClock::new();
-    let mut cam = CameraParams::default();
-    let mut last_t = clock.now_ticks();
-    let mut title_timer_ms = 0.0f64;
-    let mut fps_accum_ms = 0.0f64;
-    let mut fps_frames = 0u32;
-    let mut display_fps = 60.0f64;
-    let mut burst_msg = String::new();
-    let mut cur_w = 1280u32;
-    let mut cur_h = 720u32;
+    let pacer_timer = unsafe {
+        let mut h = CreateWaitableTimerExW(
+            ptr::null_mut(),
+            ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        );
+        if h.is_null() {
+            h = CreateWaitableTimerExW(ptr::null_mut(), ptr::null(), 0, TIMER_ALL_ACCESS);
+        }
+        h
+    };
 
-    println!("LayerBench Interactive 3D Window active.");
+    let mut cam = CameraParams::default();
+    let mut hud = HudState::default();
+    let burst_shared = Arc::new(Mutex::new(BurstStatusSnapshot::default()));
+    let mut telemetry = TelemetrySnapshot {
+        gpu_name: d3d_renderer.as_ref().map_or_else(
+            || "GDI Software".to_string(),
+            |r| r.adapter_name().to_string(),
+        ),
+        backend_tag: if d3d_renderer.is_some() {
+            "D3D12".to_string()
+        } else {
+            "GDI-SW".to_string()
+        },
+        ..TelemetrySnapshot::default()
+    };
+
+    let mut hud_rgba: Vec<u8> = Vec::new();
+    let mut hud_layout = compute_hud_layout(init_rw, init_rh);
+
+    let mut last_t = clock.now_ticks();
+    let mut next_cap_deadline = last_t as f64;
+    let mut last_prev_rmb = false;
+    let mut last_mx = 0i32;
+    let mut last_my = 0i32;
+    let mut prev_pad_buttons = 0u16;
+    let mut frame_window: VecDeque<f64> = VecDeque::with_capacity(120);
+    let mut hud_refresh_ms = 0.0f64;
+    let mut title_timer_ms = 0.0f64;
+    let mut applied_res = settings.resolution;
+    let mut applied_vram = settings.vram_pressure_mb;
+    let mut applied_workers = settings.cpu_workers;
+    let mut applied_voices = settings.audio_voices;
+
+    println!("LayerBench v0.3.0 Interactive Stress Lab active.");
     println!(
-        "Controls: WASD/Arrows = orbit, Q/E = zoom, Space = pause/resume, R = stress burst, Esc = quit"
+        "Controls: Tab/F1 = toggle HUD | Mouse / Up,Down,Left,Right,Enter = live edit | 1..4 = 720p/1080p/1440p/4K | WASD/QE/RMB = camera | Space = pause | R = burst | Esc = quit"
     );
 
     while INTERACTIVE_RUNNING.load(Ordering::SeqCst) {
@@ -904,31 +1199,144 @@ pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
         let dt = (dt_ms / 1000.0) as f32;
         last_t = now_t;
 
-        // Keyboard orbit / zoom
+        frame_window.push_back(dt_ms);
+        if frame_window.len() > 120 {
+            frame_window.pop_front();
+        }
+        telemetry.push_frametime(dt_ms as f32);
+        telemetry.frame_ms = dt_ms;
+        telemetry.paused = INTERACTIVE_PAUSED.load(Ordering::SeqCst);
+
+        let cur_sw = INTERACTIVE_SWAP_W.load(Ordering::SeqCst).max(64);
+        let cur_sh = INTERACTIVE_SWAP_H.load(Ordering::SeqCst).max(64);
+        let (target_rw, target_rh) = settings.resolution.dimensions();
+
+        // Process queued mouse & keyboard HUD events
+        let mut action_queue: Vec<HudAction> = Vec::new();
+        if let Ok(mut q) = INTERACTIVE_EVENTS.lock() {
+            while let Some(ev) = q.pop_front() {
+                match ev {
+                    InteractiveInputEvent::MouseMove(mx, my) => {
+                        let hx = (mx * target_rw as i32) / cur_sw as i32;
+                        let hy = (my * target_rh as i32) / cur_sh as i32;
+                        handle_hud_mouse_move(&hud_layout, &mut hud, hx, hy);
+                    }
+                    InteractiveInputEvent::MouseClick(mx, my) => {
+                        let hx = (mx * target_rw as i32) / cur_sw as i32;
+                        let hy = (my * target_rh as i32) / cur_sh as i32;
+                        let (_consumed, act) =
+                            handle_hud_mouse_click(&hud_layout, &mut hud, &mut settings, hx, hy);
+                        if act != HudAction::None {
+                            action_queue.push(act);
+                        }
+                    }
+                    InteractiveInputEvent::Key(ke) => match ke {
+                        PendingKeyEvent::ToggleHud => {
+                            hud.visible = !hud.visible;
+                            hud.dirty = true;
+                        }
+                        PendingKeyEvent::MoveSel(d) if hud.visible => {
+                            hud.move_selection(d);
+                        }
+                        PendingKeyEvent::StepSel(d) if hud.visible => {
+                            let item = HudItem::from_index(hud.selected_idx);
+                            let act = settings.apply_hud_step(item, d);
+                            hud.dirty = true;
+                            if act != HudAction::None {
+                                action_queue.push(act);
+                            }
+                        }
+                        PendingKeyEvent::ActivateSel if hud.visible => {
+                            let item = HudItem::from_index(hud.selected_idx);
+                            let act = settings.apply_hud_step(item, 1);
+                            hud.dirty = true;
+                            if act != HudAction::None {
+                                action_queue.push(act);
+                            }
+                        }
+                        PendingKeyEvent::SetRes(res) => {
+                            settings.resolution = res;
+                            hud.dirty = true;
+                            action_queue.push(HudAction::SettingChanged);
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        }
+
+        // Keyboard camera controls (WASD+QE, plus Arrows when HUD is hidden)
         let down = |vk: usize| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
-        if down(VK_A) || down(VK_LEFT) {
+        if down(VK_A) || (!hud.visible && down(VK_LEFT)) {
             cam.yaw -= 1.4 * dt;
         }
-        if down(VK_D) || down(VK_RIGHT) {
+        if down(VK_D) || (!hud.visible && down(VK_RIGHT)) {
             cam.yaw += 1.4 * dt;
         }
-        if down(VK_W) || down(VK_UP) {
+        if down(VK_W) || (!hud.visible && down(VK_UP)) {
             cam.pitch = (cam.pitch + 1.0 * dt).min(1.35);
         }
-        if down(VK_S) || down(VK_DOWN) {
+        if down(VK_S) || (!hud.visible && down(VK_DOWN)) {
             cam.pitch = (cam.pitch - 1.0 * dt).max(0.08);
         }
         if down(VK_Q) {
-            cam.distance = (cam.distance + 4.0 * dt).min(20.0);
+            cam.distance = (cam.distance + 4.5 * dt).min(20.0);
         }
         if down(VK_E) {
-            cam.distance = (cam.distance - 4.0 * dt).max(3.5);
+            cam.distance = (cam.distance - 4.5 * dt).max(3.5);
         }
 
-        // XInput controller orbit / zoom (slot 0)
+        // Right-mouse drag + wheel zoom
+        let rmb = INTERACTIVE_RMB_DOWN.load(Ordering::SeqCst);
+        let mx = INTERACTIVE_MOUSE_X.load(Ordering::Relaxed);
+        let my = INTERACTIVE_MOUSE_Y.load(Ordering::Relaxed);
+        if rmb && last_prev_rmb {
+            cam.yaw += ((mx - last_mx) as f32) * 0.0055;
+            cam.pitch = (cam.pitch - ((my - last_my) as f32) * 0.0045).clamp(0.08, 1.35);
+        }
+        last_prev_rmb = rmb;
+        last_mx = mx;
+        last_my = my;
+        let wheel = INTERACTIVE_WHEEL_DELTA.swap(0, Ordering::SeqCst);
+        if wheel != 0 {
+            cam.distance = (cam.distance - (wheel as f32 / 120.0) * 0.75).clamp(3.5, 20.0);
+        }
+
+        // XInput slot 0: thumbsticks/triggers for camera, D-Pad/A/B for HUD
         if let Some((_, xget)) = xinput {
             let mut xs = XINPUT_STATE::default();
             if unsafe { xget(0, &mut xs) } == 0 {
+                let btns = xs.Gamepad.wButtons;
+                let pressed = btns & !prev_pad_buttons;
+                prev_pad_buttons = btns;
+                if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_BACK)) != 0 {
+                    hud.visible = !hud.visible;
+                    hud.dirty = true;
+                }
+                if hud.visible {
+                    if (pressed & XINPUT_GAMEPAD_DPAD_UP) != 0 {
+                        hud.move_selection(-1);
+                    }
+                    if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) != 0 {
+                        hud.move_selection(1);
+                    }
+                    if (pressed & XINPUT_GAMEPAD_DPAD_LEFT) != 0 {
+                        let act =
+                            settings.apply_hud_step(HudItem::from_index(hud.selected_idx), -1);
+                        hud.dirty = true;
+                        if act != HudAction::None {
+                            action_queue.push(act);
+                        }
+                    }
+                    if (pressed & (XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_A)) != 0 {
+                        let act = settings.apply_hud_step(HudItem::from_index(hud.selected_idx), 1);
+                        hud.dirty = true;
+                        if act != HudAction::None {
+                            action_queue.push(act);
+                        }
+                    }
+                }
+
                 let lx = xs.Gamepad.sThumbLX as f32 / 32768.0;
                 let ly = xs.Gamepad.sThumbLY as f32 / 32768.0;
                 if lx.abs() > 0.18 {
@@ -945,91 +1353,254 @@ pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
             }
         }
 
-        if !INTERACTIVE_PAUSED.load(Ordering::SeqCst) {
+        if !telemetry.paused {
             cam.anim_time += dt;
         }
 
-        // On-demand edge-case burst (`R`)
-        if INTERACTIVE_BURST_REQ.swap(false, Ordering::SeqCst) {
-            let (s_res, _, _) = sync::run_suite(false);
-            let v_res = veh::run_suite(false);
-            let a_ok = run_spatial_audio_engine(&pak, 25)
-                .map(|m| m.nan_or_inf_count == 0 && m.underruns == 0)
-                .unwrap_or(false);
-            burst_msg = format!(
-                " | Burst: sync={} veh={} audio={}",
-                if s_res.passed { "OK" } else { "ERR" },
-                if v_res.passed { "OK" } else { "ERR" },
-                if a_ok { "OK" } else { "ERR" }
-            );
-            println!(
-                "[Burst] sync={:.1}ms ({}) | veh={:.1}ms ({}) | audio={}",
-                s_res.duration_ms, s_res.passed, v_res.duration_ms, v_res.passed, a_ok
-            );
-        }
-
-        let new_w = INTERACTIVE_W.load(Ordering::SeqCst);
-        let new_h = INTERACTIVE_H.load(Ordering::SeqCst);
-        if new_w != cur_w || new_h != cur_h {
-            cur_w = new_w;
-            cur_h = new_h;
+        // Apply live backend mutations (Resolution, VRAM pressure, CPU workers, Audio voices)
+        if settings.resolution != applied_res {
+            applied_res = settings.resolution;
+            let (rw, rh) = applied_res.dimensions();
+            let (fit_w, fit_h) = fitted_window_client_size(rw, rh);
+            let (ow, oh) = adjust_window_outer_size(fit_w as i32, fit_h as i32);
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    ow,
+                    oh,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            INTERACTIVE_SWAP_W.store(fit_w, Ordering::SeqCst);
+            INTERACTIVE_SWAP_H.store(fit_h, Ordering::SeqCst);
             if let Some(ref mut r) = d3d_renderer {
-                let _ = r.resize_interactive(cur_w, cur_h);
+                let _ = r.resize_interactive(rw, rh, fit_w, fit_h);
+            }
+            hud.dirty = true;
+        } else if let Some(ref mut r) = d3d_renderer {
+            let (rw, rh) = settings.resolution.dimensions();
+            if r.output_dims() != (rw, rh) || r.swapchain_dims() != (cur_sw, cur_sh) {
+                let _ = r.resize_interactive(rw, rh, cur_sw, cur_sh);
+                hud.dirty = true;
             }
         }
 
+        if settings.vram_pressure_mb != applied_vram {
+            if let Some(ref mut r) = d3d_renderer {
+                settings.vram_pressure_mb = r.set_vram_pressure_mb(settings.vram_pressure_mb);
+            }
+            applied_vram = settings.vram_pressure_mb;
+            hud.dirty = true;
+        }
+        if settings.cpu_workers != applied_workers {
+            worker_pool.set_worker_count(settings.cpu_workers as usize);
+            applied_workers = settings.cpu_workers;
+            hud.dirty = true;
+        }
+        if settings.audio_voices != applied_voices {
+            if let Some(ref ah) = audio_handle {
+                ah.set_voices(settings.audio_voices);
+            }
+            applied_voices = settings.audio_voices;
+            hud.dirty = true;
+        }
+
+        // Dispatch live edge-case bursts (`R` key or HUD burst buttons)
+        if INTERACTIVE_BURST_REQ.swap(false, Ordering::SeqCst) {
+            action_queue.push(HudAction::FireVehBurst);
+            action_queue.push(HudAction::FireIocpBurst);
+            action_queue.push(HudAction::FireResizeBurst);
+        }
+        for act in action_queue {
+            match act {
+                HudAction::FireVehBurst => {
+                    if let Ok(mut b) = burst_shared.lock() {
+                        b.veh = "Running...".to_string();
+                    }
+                    let bs = Arc::clone(&burst_shared);
+                    std::thread::spawn(move || {
+                        let res = veh::run_suite(false);
+                        if let Ok(mut b) = bs.lock() {
+                            b.veh = format!(
+                                "{} {}/{} ({:.1}ms)",
+                                if res.passed { "PASS" } else { "FAIL" },
+                                res.checks.iter().filter(|c| c.passed).count(),
+                                res.checks.len(),
+                                res.duration_ms
+                            );
+                        }
+                    });
+                    hud.dirty = true;
+                }
+                HudAction::FireIocpBurst => {
+                    if let Ok(mut b) = burst_shared.lock() {
+                        b.iocp = "Running...".to_string();
+                    }
+                    let bs = Arc::clone(&burst_shared);
+                    let pak_clone = pak_path.to_path_buf();
+                    std::thread::spawn(move || {
+                        let (res, _) = vfs::run_suite(&pak_clone, false);
+                        if let Ok(mut b) = bs.lock() {
+                            b.iocp = format!(
+                                "{} {}/{} ({:.1}ms)",
+                                if res.passed { "PASS" } else { "FAIL" },
+                                res.checks.iter().filter(|c| c.passed).count(),
+                                res.checks.len(),
+                                res.duration_ms
+                            );
+                        }
+                    });
+                    hud.dirty = true;
+                }
+                HudAction::FireResizeBurst => {
+                    let rt0 = clock.now_ticks();
+                    let fc0 = build_frame_constants(0, 0, &CameraParams::default(), Mat4::IDENTITY);
+                    let finite = fc0.view_proj.iter().all(|v| v.is_finite());
+                    let mut resize_ok = finite;
+                    if let Some(ref mut r) = d3d_renderer {
+                        let (rw, rh) = settings.resolution.dimensions();
+                        let (sw, sh) = r.swapchain_dims();
+                        resize_ok &= r.resize_interactive(64, 64, sw, sh).is_ok()
+                            && r.resize_interactive(rw, rh, sw, sh).is_ok();
+                    }
+                    let ms = clock.elapsed_ms(rt0, clock.now_ticks());
+                    if let Ok(mut b) = burst_shared.lock() {
+                        b.resize = if resize_ok {
+                            format!("PASS 0x0 ({ms:.1}ms)")
+                        } else {
+                            "FAIL".to_string()
+                        };
+                    }
+                    hud.dirty = true;
+                }
+                _ => {}
+            }
+        }
+
+        if let Ok(b) = burst_shared.lock() {
+            telemetry.bursts = b.clone();
+        }
+        std::hint::black_box(worker_pool.total_work_ticks());
+
+        // Update telemetry snapshot & regenerate HUD texture cleanly when dirty or on 100ms cadence
+        hud_refresh_ms += dt_ms;
+        if hud.dirty || hud_refresh_ms >= 100.0 || hud_rgba.is_empty() {
+            let slice: Vec<f64> = frame_window.iter().copied().collect();
+            let (avg, l1, l01) = compute_fps_percentiles(&slice);
+            telemetry.fps = avg;
+            telemetry.one_pct_low_fps = l1;
+            telemetry.point_one_pct_low_fps = l01;
+            if let Some(ref r) = d3d_renderer {
+                let g = r.last_gpu_ms();
+                telemetry.gpu_ms = if g > 0.0 { g } else { dt_ms };
+                let (vu, vb) = r.query_vram_mb();
+                telemetry.vram_used_mb = vu;
+                telemetry.vram_budget_mb = vb;
+            }
+            let (hud_w, hud_h) = settings.resolution.dimensions();
+            let (bytes, layout) =
+                render_hud_overlay_rgba(hud_w, hud_h, &hud, &settings, &telemetry);
+            hud_rgba = bytes;
+            hud_layout = layout;
+            hud.dirty = false;
+            hud_refresh_ms = 0.0;
+        }
+
+        // Render frame (D3D12 hardware or GDI software fallback)
         if let Some(ref mut r) = d3d_renderer {
-            if r.render_interactive_frame(&cam).is_err() {
+            if r.render_interactive_frame(&cam, &settings, Some(&hud_rgba), 0)
+                .is_err()
+            {
                 unsafe { Sleep(16) };
+            } else {
+                let g_ms = r.last_gpu_ms();
+                settings.update_auto_drs(if g_ms > 0.0 { g_ms } else { dt_ms });
             }
         } else if let Some((ref mesh, ref ca, ref cn, ref ba, ref bn)) = fallback_assets {
-            let rw = cur_w.clamp(160, 640);
-            let rh = cur_h.clamp(90, 360);
+            let rw = cur_sw.clamp(160, 640);
+            let rh = cur_sh.clamp(90, 360);
             let textures = SceneTextures {
                 courtyard_albedo: ca,
                 courtyard_normal: cn,
                 bronze_albedo: ba,
                 bronze_normal: bn,
             };
-            let rgba = render_reference_scene(rw, rh, mesh, &textures, &cam);
-            present_gdi_fallback(hwnd, cur_w, cur_h, rw, rh, &rgba);
+            let mut rgba = render_reference_scene(rw, rh, mesh, &textures, &cam);
+            let _ = composite_hud_over_rgba(rw, rh, &mut rgba, &hud, &settings, &telemetry);
+            present_gdi_fallback(hwnd, cur_sw, cur_sh, rw, rh, &rgba);
         }
 
-        fps_accum_ms += dt_ms;
-        fps_frames += 1;
+        // Closed-loop FPS Cap pacer (`30`, `60`, `120` FPS)
+        let cap = settings.fps_cap.target_fps();
+        if cap > 0 {
+            let target_ticks = (clock.freq() as f64) / (cap as f64);
+            next_cap_deadline += target_ticks;
+            let now2 = clock.now_ticks() as f64;
+            if now2 - next_cap_deadline > target_ticks * 2.0 {
+                next_cap_deadline = now2 + target_ticks;
+            }
+            loop {
+                let n = clock.now_ticks();
+                let rem_ms = ((next_cap_deadline - n as f64) * 1000.0) / (clock.freq() as f64);
+                if rem_ms <= 0.0 {
+                    break;
+                }
+                if rem_ms > 1.8 && !pacer_timer.is_null() {
+                    let due_100ns = -((rem_ms - 1.0).max(0.5) * 10_000.0) as i64;
+                    unsafe {
+                        SetWaitableTimer(
+                            pacer_timer,
+                            &due_100ns,
+                            0,
+                            ptr::null(),
+                            ptr::null_mut(),
+                            0,
+                        );
+                        WaitForSingleObject(pacer_timer, 20);
+                    }
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        } else {
+            next_cap_deadline = clock.now_ticks() as f64;
+        }
+
+        // Update concise window title bar
         title_timer_ms += dt_ms;
         if title_timer_ms >= 250.0 {
-            if fps_accum_ms > 0.0 {
-                display_fps = (fps_frames as f64) * 1000.0 / fps_accum_ms;
-            }
-            let (vram_used, vram_budget) = d3d_renderer
-                .as_ref()
-                .map(|r| r.query_vram_mb())
-                .unwrap_or((0.0, 0.0));
-            let paused_tag = if INTERACTIVE_PAUSED.load(Ordering::SeqCst) {
-                " [PAUSED]"
-            } else {
-                ""
-            };
-            let backend_tag = if d3d_renderer.is_some() {
-                "D3D12"
-            } else {
-                "GDI-SW"
-            };
+            let (rw, rh) = settings.resolution.dimensions();
             let title_text = format!(
-                "LayerBench [{backend_tag}]{paused_tag} | {display_fps:.1} FPS ({:.2} ms) | {cur_w}x{cur_h} | VRAM: {vram_used:.0}/{vram_budget:.0} MiB{burst_msg} | WASD/Space/R/Esc",
-                1000.0 / display_fps.max(1.0)
+                "LayerBench v0.3.0 [{}] | {:.1} FPS | {}x{} ({}%) | RT: {} | VRAM: {:.0}/{:.0} MiB | Tab/F1:HUD | 1-4:Res | Esc:Quit",
+                telemetry.backend_tag,
+                telemetry.fps,
+                rw,
+                rh,
+                settings.effective_scale_pct(),
+                if settings.rt_supported {
+                    settings.rt_mode.label()
+                } else {
+                    "N/A"
+                },
+                telemetry.vram_used_mb,
+                telemetry.vram_budget_mb
             );
             let w_title = to_wide(&title_text);
             unsafe {
                 SetWindowTextW(hwnd, w_title.as_ptr());
             }
             title_timer_ms = 0.0;
-            fps_accum_ms = 0.0;
-            fps_frames = 0;
         }
     }
 
+    if !pacer_timer.is_null() {
+        unsafe { CloseHandle(pacer_timer) };
+    }
+    drop(audio_handle);
+    drop(worker_pool);
     drop(d3d_renderer);
     unsafe {
         DestroyWindow(hwnd);

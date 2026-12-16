@@ -2,6 +2,7 @@
 
 pub mod d3d12_probe;
 pub mod d3d12_scene;
+pub mod d3d12_v3;
 pub mod dx12;
 pub mod ffi;
 pub mod pe_tls;
@@ -13,6 +14,7 @@ pub mod window;
 
 use self::dx12::{Dx12Procs, acquire_best_adapter, create_dxgi_factory4};
 use self::ffi::{GetSystemInfo, SYSTEM_INFO, from_wide_z};
+use crate::lab::{LabSettings, ResolutionMatrixEntry};
 use crate::pak::{AssetPack, ensure_and_verify_pak};
 use crate::platform::{
     GauntletOutput, HostMetadata, RunOptions, ScreenshotMeta, suite_matches_filter,
@@ -27,6 +29,7 @@ pub fn run_all_suites(
     let mut host = HostMetadata::default();
     populate_basic_host_metadata(&mut host);
     let mut screenshot = ScreenshotMeta::default();
+    let mut matrix: Vec<ResolutionMatrixEntry> = Vec::new();
     let mut suites = Vec::with_capacity(8);
     let filter = opts.suite_filter.as_deref();
     let torture = opts.torture;
@@ -76,7 +79,8 @@ pub fn run_all_suites(
             pak_opt.as_ref(),
             screenshot_path,
             &mut screenshot,
-            torture,
+            opts,
+            &mut matrix,
         ));
     }
 
@@ -85,12 +89,13 @@ pub fn run_all_suites(
     }
 
     if suite_matches_filter("08_input_window_pacing", filter) {
-        suites.push(window::run_suite(torture));
+        suites.push(window::run_suite(pak_path, torture));
     }
 
     GauntletOutput {
         host,
         screenshot,
+        matrix,
         suites,
     }
 }
@@ -104,6 +109,6 @@ fn populate_basic_host_metadata(host: &mut HostMetadata) {
     host.page_size = si.dwPageSize.max(4096);
 }
 
-pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
-    window::run_interactive(pak_path)
+pub fn run_interactive(pak_path: &Path, settings: &LabSettings) -> Result<(), String> {
+    window::run_interactive(pak_path, settings)
 }

@@ -7,13 +7,14 @@ use std::marker::PhantomData;
 use std::ptr;
 
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
+pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
+pub const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
+pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
+pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
 pub const DXGI_FORMAT_D32_FLOAT: u32 = 40;
 pub const DXGI_FORMAT_R32_FLOAT: u32 = 41;
-pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
-pub const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
-pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
-pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
 pub const DXGI_FORMAT_R32_UINT: u32 = 42;
 
 pub const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
@@ -55,7 +56,9 @@ pub const D3D12_RESOURCE_STATE_INDEX_BUFFER: u32 = 0x2;
 pub const D3D12_RESOURCE_STATE_RENDER_TARGET: u32 = 0x4;
 pub const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
 pub const D3D12_RESOURCE_STATE_DEPTH_WRITE: u32 = 0x10;
+pub const D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 pub const D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+pub const D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE: u32 = 0x40 | 0x80;
 pub const D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT: u32 = 0x200;
 pub const D3D12_RESOURCE_STATE_COPY_DEST: u32 = 0x400;
 pub const D3D12_RESOURCE_STATE_COPY_SOURCE: u32 = 0x800;
@@ -65,6 +68,9 @@ pub const D3D12_RESOURCE_STATE_PRESENT: u32 = 0;
 pub const D3D12_FEATURE_D3D12_OPTIONS: u32 = 0;
 pub const D3D12_FEATURE_FEATURE_LEVELS: u32 = 2;
 pub const D3D12_FEATURE_D3D12_OPTIONS1: u32 = 8;
+pub const D3D12_FEATURE_D3D12_OPTIONS5: u32 = 27;
+pub const D3D12_QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1;
+pub const D3D12_QUERY_TYPE_TIMESTAMP: u32 = 2;
 pub const D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: u32 = 1;
 
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: u32 = 0;
@@ -184,6 +190,18 @@ pub const IID_ID3D12COMMANDSIGNATURE: GUID = GUID::from_u128(
     0xec80,
     0x4f0a,
     [0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1],
+);
+pub const IID_ID3D12QUERYHEAP: GUID = GUID::from_u128(
+    0x0d9658ae,
+    0xed45,
+    0x469e,
+    [0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4],
+);
+pub const IID_ID3D12DEVICE5: GUID = GUID::from_u128(
+    0x8b4f173b,
+    0x2fea,
+    0x4b80,
+    [0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d],
 );
 
 /// RAII COM pointer wrapper that invokes `IUnknown::Release` (vtable slot 2) on `Drop`.
@@ -579,6 +597,40 @@ pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
     pub Int64ShaderOps: BOOL,
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
+    pub SRVOnlyTiledResourceTier3: BOOL,
+    pub RenderPassesTier: u32,
+    pub RaytracingTier: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_QUERY_HEAP_DESC {
+    pub Type: u32,
+    pub Count: u32,
+    pub NodeMask: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    pub Type: u32,
+    pub Flags: u32,
+    pub NumDescs: u32,
+    pub DescsLayout: u32,
+    pub InstanceDescsOrPtr: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    pub ResultDataMaxSizeInBytes: u64,
+    pub ScratchDataSizeInBytes: u64,
+    pub UpdateScratchDataSizeInBytes: u64,
+}
+
 #[repr(C)]
 pub struct D3D12_FEATURE_DATA_FEATURE_LEVELS {
     pub NumFeatureLevels: u32,
@@ -803,6 +855,22 @@ impl D3D12_SHADER_RESOURCE_VIEW_DESC {
             },
         }
     }
+
+    pub fn structured_buffer(num_elements: u32, stride_bytes: u32) -> Self {
+        Self {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: 1, // D3D12_SRV_DIMENSION_BUFFER
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            u: D3D12_SRV_UNION {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: num_elements,
+                    StructureByteStride: stride_bytes,
+                    Flags: 0,
+                },
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -954,6 +1022,25 @@ pub struct D3D12_BLEND_DESC {
     pub AlphaToCoverageEnable: BOOL,
     pub IndependentBlendEnable: BOOL,
     pub RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC; 8],
+}
+
+impl D3D12_BLEND_DESC {
+    pub fn alpha_blend() -> Self {
+        let mut d = Self::default();
+        d.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: 1,
+            LogicOpEnable: 0,
+            SrcBlend: 5,       // D3D12_BLEND_SRC_ALPHA
+            DestBlend: 6,      // D3D12_BLEND_INV_SRC_ALPHA
+            BlendOp: 1,        // D3D12_BLEND_OP_ADD
+            SrcBlendAlpha: 2,  // D3D12_BLEND_ONE
+            DestBlendAlpha: 6, // D3D12_BLEND_INV_SRC_ALPHA
+            BlendOpAlpha: 1,
+            LogicOp: 4,
+            RenderTargetWriteMask: 0x0F,
+        };
+        d
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1630,6 +1717,55 @@ pub fn device_create_command_signature(
     }
 }
 
+pub fn device_create_query_heap(
+    device: &ComPtr,
+    desc: &D3D12_QUERY_HEAP_DESC,
+) -> Result<ComPtr, HRESULT> {
+    let mut out: *mut c_void = ptr::null_mut();
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_QUERY_HEAP_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { std::mem::transmute(*device.vtbl().add(39)) };
+    let hr = unsafe { f(device.as_ptr(), desc, &IID_ID3D12QUERYHEAP, &mut out) };
+    if hr < 0 {
+        Err(hr)
+    } else {
+        Ok(unsafe { ComPtr::from_raw(out) }.unwrap())
+    }
+}
+
+pub fn device5_get_rt_prebuild_info(
+    device5: &ComPtr,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+        *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    ) = unsafe { std::mem::transmute(*device5.vtbl().add(63)) };
+    unsafe { f(device5.as_ptr(), inputs, &mut info) };
+    info
+}
+
+/// Queries D3D12 OPTIONS5 raytracing capability (`(supported, raytracing_tier, render_passes_tier)`).
+pub fn query_dxr_options5(device: &ComPtr) -> (bool, u32, u32) {
+    let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    if unsafe { device_check_feature_support(device, D3D12_FEATURE_D3D12_OPTIONS5, &mut opts5) }
+        .is_ok()
+    {
+        (
+            opts5.RaytracingTier >= 10,
+            opts5.RaytracingTier,
+            opts5.RenderPassesTier,
+        )
+    } else {
+        (false, 0, 0)
+    }
+}
+
 pub fn device_create_fence(device: &ComPtr, initial_value: u64) -> Result<ComPtr, HRESULT> {
     let mut out: *mut c_void = ptr::null_mut();
     let f: unsafe extern "system" fn(
@@ -1766,6 +1902,14 @@ pub fn queue_wait(queue: &ComPtr, fence: &ComPtr, value: u64) -> Result<(), HRES
         unsafe { std::mem::transmute(*queue.vtbl().add(15)) };
     let hr = unsafe { f(queue.as_ptr(), fence.as_ptr(), value) };
     if hr < 0 { Err(hr) } else { Ok(()) }
+}
+
+pub fn queue_get_timestamp_frequency(queue: &ComPtr) -> Result<u64, HRESULT> {
+    let mut freq = 0u64;
+    let f: unsafe extern "system" fn(*mut c_void, *mut u64) -> HRESULT =
+        unsafe { std::mem::transmute(*queue.vtbl().add(16)) };
+    let hr = unsafe { f(queue.as_ptr(), &mut freq) };
+    if hr < 0 { Err(hr) } else { Ok(freq) }
 }
 
 pub fn fence_completed_value(fence: &ComPtr) -> u64 {
@@ -2007,6 +2151,57 @@ pub fn cmd_om_set_render_targets(
     };
     let dsv_ptr = dsv.map_or(ptr::null(), |d| d as *const _);
     unsafe { f(cmd.as_ptr(), cnt, rtv_ptr, 1, dsv_ptr) };
+}
+
+pub fn cmd_om_set_render_targets_many(
+    cmd: &ComPtr,
+    rtvs: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+    dsv: Option<&D3D12_CPU_DESCRIPTOR_HANDLE>,
+) {
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        BOOL,
+        *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) = unsafe { std::mem::transmute(*cmd.vtbl().add(46)) };
+    let rtv_ptr = if rtvs.is_empty() {
+        ptr::null()
+    } else {
+        rtvs.as_ptr()
+    };
+    let dsv_ptr = dsv.map_or(ptr::null(), |d| d as *const _);
+    unsafe { f(cmd.as_ptr(), rtvs.len() as u32, rtv_ptr, 0, dsv_ptr) };
+}
+
+pub fn cmd_end_query(cmd: &ComPtr, query_heap: &ComPtr, query_type: u32, index: u32) {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) =
+        unsafe { std::mem::transmute(*cmd.vtbl().add(53)) };
+    unsafe { f(cmd.as_ptr(), query_heap.as_ptr(), query_type, index) };
+}
+
+pub fn cmd_resolve_query_data(
+    cmd: &ComPtr,
+    query_heap: &ComPtr,
+    query_type: u32,
+    start_index: u32,
+    num_queries: u32,
+    dest_buf: &ComPtr,
+    aligned_dest_offset: u64,
+) {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64) =
+        unsafe { std::mem::transmute(*cmd.vtbl().add(54)) };
+    unsafe {
+        f(
+            cmd.as_ptr(),
+            query_heap.as_ptr(),
+            query_type,
+            start_index,
+            num_queries,
+            dest_buf.as_ptr(),
+            aligned_dest_offset,
+        )
+    };
 }
 
 pub fn cmd_clear_dsv(cmd: &ComPtr, dsv: D3D12_CPU_DESCRIPTOR_HANDLE, depth: f32) {

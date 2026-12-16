@@ -3,17 +3,23 @@
 //! performs GPU readback, verifies SSIM >= 0.990 against the deterministic CPU reference,
 //! and writes `layerbench_frame.png`. Also powers real-time `--interactive` SwapChain rendering.
 
+use super::d3d12_v3::{
+    render_and_capture_hud_1080p, run_resolution_matrix_benchmark,
+    verify_postfx_complexity_lights_live, verify_rt_shadows_reflections_live,
+    verify_upscaler_easu_rcas_live,
+};
 use super::dx12::*;
 use super::ffi::{
     CloseHandle, CreateEventW, HANDLE, HWND, INFINITE, QpcClock, RECT, WAIT_OBJECT_0,
     WaitForSingleObject,
 };
 use crate::json::JsonValue;
+use crate::lab::{ResolutionMatrixEntry, ResolutionPreset, ResolutionTarget, TelemetrySnapshot};
 use crate::pak::{
     AssetPack, MeshSubRange, ProceduralMeshBundle, ProceduralTexture, SceneVertex,
     decode_mesh_bundle, decode_texture,
 };
-use crate::platform::{CheckRecorder, ScreenshotMeta, SuiteResult};
+use crate::platform::{CheckRecorder, RunOptions, ScreenshotMeta, SuiteResult};
 use crate::png::encode_rgba8;
 use crate::scene::{
     COMPUTE_MATH_EDGE_HLSL, COMPUTE_WAVE_PARITY_HLSL, CameraParams, FrameConstants, MIP_PROBE_HLSL,
@@ -36,8 +42,10 @@ pub fn run_suite(
     pak: Option<&AssetPack>,
     screenshot_path: &Path,
     screenshot_meta: &mut ScreenshotMeta,
-    torture: bool,
+    opts: &RunOptions,
+    matrix_out: &mut Vec<ResolutionMatrixEntry>,
 ) -> SuiteResult {
+    let torture = opts.torture;
     let clock = QpcClock::new();
     let t0 = clock.now_ticks();
 
@@ -81,7 +89,7 @@ pub fn run_suite(
         }
     };
 
-    let mut rec = CheckRecorder::with_capacity(10);
+    let mut rec = CheckRecorder::with_capacity(15);
     let cam = CameraParams::default();
     let mut main_renderer_opt =
         D3d12SceneRenderer::new_offscreen(&assets, SCENE_WIDTH, SCENE_HEIGHT).ok();
@@ -341,12 +349,101 @@ pub fn run_suite(
         },
     );
 
+    // 11. Multi-resolution matrix (720p / 1080p / 1440p / 4K + RT OFF/ON)
+    let mut hud_tele = TelemetrySnapshot::default();
+    rec.record(
+        "resolution_matrix_720p_1080p_1440p_4k",
+        "Multi-Resolution Matrix (720p/1080p/1440p/4K)",
+        || {
+            let full_matrix = opts.res_target == ResolutionTarget::Matrix;
+            let save_res = match opts.res_target {
+                ResolutionTarget::Matrix => Some(ResolutionPreset::Res4k),
+                ResolutionTarget::Single(ResolutionPreset::Res720p) => None,
+                ResolutionTarget::Single(other) => Some(other),
+            };
+            let (entries, shot_opt, tele) = run_resolution_matrix_benchmark(
+                pak,
+                &opts.settings,
+                full_matrix,
+                save_res,
+                Some(screenshot_path),
+            )?;
+            hud_tele = tele;
+            if let Some(shot) = shot_opt {
+                *screenshot_meta = shot;
+            }
+            for e in &entries {
+                if e.ssim < 0.90 && opts.settings.is_reference_exact_mode() {
+                    return Err(format!(
+                        "Matrix {} RT={} SSIM {:.4} below 0.90",
+                        e.resolution, e.rt_mode, e.ssim
+                    ));
+                }
+            }
+            let summary = format!(
+                "{} passes (720p..4K), 4K={:.1} FPS / SSIM={:.4}",
+                entries.len(),
+                entries
+                    .iter()
+                    .find(|e| e.width == 3840 && e.rt_mode == "off")
+                    .map_or(0.0, |e| e.avg_fps),
+                entries
+                    .iter()
+                    .find(|e| e.width == 3840 && e.rt_mode == "off")
+                    .map_or(0.0, |e| e.ssim),
+            );
+            *matrix_out = entries;
+            Ok(summary)
+        },
+    );
+
+    // 12. Built-in EASU+RCAS upscaler (Quality/Balanced/Performance)
+    rec.record(
+        "upscaler_easu_rcas_live_pass",
+        "Built-in EASU+RCAS Upscaler (67%/58%/50%)",
+        || verify_upscaler_easu_rcas_live(pak),
+    );
+
+    // 13. Full v3 post-FX + 4x complexity + 32 dynamic point lights
+    rec.record(
+        "deferred_postfx_ssao_ssr_fog_taa_bloom",
+        "PostFX (SSAO/SSR/VolFog/TAA/Bloom) + 4x + 32 Lights",
+        || verify_postfx_complexity_lights_live(pak),
+    );
+
+    // 14. Ray-traced shadows & reflections pass (hardware capability gated)
+    rec.record(
+        "rt_shadows_reflections_pass",
+        "GPU Ray-Traced Shadows & Reflections",
+        || verify_rt_shadows_reflections_live(pak),
+    );
+
+    // 15. Pure-std bitmap HUD + live Stress-Lab composite (+ --capture-hud export)
+    rec.record(
+        "hud_overlay_live_composite",
+        "Pure-Std 1920x1080 HUD & Stress-Lab Composite",
+        || {
+            render_and_capture_hud_1080p(
+                pak,
+                &opts.settings,
+                &hud_tele,
+                opts.capture_hud.as_deref(),
+            )
+        },
+    );
+
     let elapsed_ms = clock.elapsed_ms(t0, clock.now_ticks());
     let passed = rec.all_passed();
 
     let mut details = JsonValue::object();
-    details.push_field("width", JsonValue::from(SCENE_WIDTH));
-    details.push_field("height", JsonValue::from(SCENE_HEIGHT));
+    details.push_field(
+        "width",
+        JsonValue::from(screenshot_meta.width.max(SCENE_WIDTH)),
+    );
+    details.push_field(
+        "height",
+        JsonValue::from(screenshot_meta.height.max(SCENE_HEIGHT)),
+    );
     details.push_field(
         "vertices_uploaded",
         JsonValue::from(assets.mesh.vertices.len()),
@@ -358,10 +455,11 @@ pub fn run_suite(
     details.push_field("ssim", JsonValue::from(ssim_val));
     details.push_field("png_bytes", JsonValue::from(first_png_bytes));
     details.push_field("png_sha256", JsonValue::from(first_png_sha));
+    details.push_field("matrix_entries", JsonValue::from(matrix_out.len()));
 
     let summary = if passed {
         format!(
-            "1280x720 SSIM={ssim_val:.4}, 4K OK, {}/{} checks OK",
+            "1280x720 SSIM={ssim_val:.4}, Matrix(720p..4K) OK, {}/{} checks OK",
             rec.passed_count(),
             rec.checks.len()
         )

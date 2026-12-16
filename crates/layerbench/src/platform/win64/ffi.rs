@@ -94,14 +94,25 @@ pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_USER: u32 = 0x0400;
 
+pub const VK_TAB: usize = 0x09;
+pub const VK_RETURN: usize = 0x0D;
 pub const VK_ESCAPE: usize = 0x1B;
 pub const VK_SPACE: usize = 0x20;
 pub const VK_LEFT: usize = 0x25;
 pub const VK_UP: usize = 0x26;
 pub const VK_RIGHT: usize = 0x27;
 pub const VK_DOWN: usize = 0x28;
+pub const VK_1: usize = 0x31;
+pub const VK_2: usize = 0x32;
+pub const VK_3: usize = 0x33;
+pub const VK_4: usize = 0x34;
 pub const VK_Q: usize = 0x51;
 pub const VK_E: usize = 0x45;
 pub const VK_W: usize = 0x57;
@@ -109,6 +120,19 @@ pub const VK_A: usize = 0x41;
 pub const VK_S: usize = 0x53;
 pub const VK_D: usize = 0x44;
 pub const VK_R: usize = 0x52;
+pub const VK_F1: usize = 0x70;
+
+pub const XINPUT_GAMEPAD_DPAD_UP: u16 = 0x0001;
+pub const XINPUT_GAMEPAD_DPAD_DOWN: u16 = 0x0002;
+pub const XINPUT_GAMEPAD_DPAD_LEFT: u16 = 0x0004;
+pub const XINPUT_GAMEPAD_DPAD_RIGHT: u16 = 0x0008;
+pub const XINPUT_GAMEPAD_BACK: u16 = 0x0020;
+pub const XINPUT_GAMEPAD_A: u16 = 0x1000;
+pub const XINPUT_GAMEPAD_B: u16 = 0x2000;
+
+pub const SPI_GETWORKAREA: u32 = 0x0030;
+pub const SM_CXSCREEN: i32 = 0;
+pub const SM_CYSCREEN: i32 = 1;
 
 pub const AF_INET: i32 = 2;
 pub const SOCK_STREAM: i32 = 1;
@@ -723,6 +747,13 @@ unsafe extern "system" {
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn IsIconic(hWnd: HWND) -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn GetSystemMetrics(nIndex: i32) -> i32;
+    pub fn SystemParametersInfoW(
+        uiAction: u32,
+        uiParam: u32,
+        pvParam: *mut c_void,
+        fWinIni: u32,
+    ) -> BOOL;
 }
 
 #[link(name = "gdi32")]

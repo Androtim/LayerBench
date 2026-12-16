@@ -1,7 +1,9 @@
 //! LayerBench library root: pure-Rust 3D conformance, audio DSP, procedural assets, and platform runners.
 
 pub mod audio;
+pub mod hud;
 pub mod json;
+pub mod lab;
 pub mod math;
 pub mod pak;
 pub mod platform;

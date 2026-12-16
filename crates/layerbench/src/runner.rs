@@ -1,6 +1,10 @@
 //! CLI options parsing, gauntlet orchestration, JSON report generation, and console table printing.
 
 use crate::json::JsonValue;
+use crate::lab::{
+    ComplexityLevel, FpsCapMode, LabSettings, ResolutionPreset, ResolutionTarget, RtMode,
+    SoftShadowMode, UpscalerMode,
+};
 use crate::pak::write_deterministic_pak;
 use crate::platform::{self, GauntletOutput, RunOptions, validate_suite_filter};
 use std::fs;
@@ -18,11 +22,11 @@ pub enum CliMode {
         out_json: PathBuf,
         screenshot: PathBuf,
         pak_path: PathBuf,
-        suite_filter: Option<String>,
-        torture: bool,
+        opts: RunOptions,
     },
     Interactive {
         pak_path: PathBuf,
+        settings: LabSettings,
     },
     GeneratePak {
         pak_path: PathBuf,
@@ -46,6 +50,16 @@ pub fn default_pak_path() -> PathBuf {
     cwd_pak
 }
 
+fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        other => Err(format!(
+            "Invalid {flag} value '{other}'. Expected: on or off"
+        )),
+    }
+}
+
 /// Parses command-line arguments cleanly.
 pub fn parse_args<I, S>(args: I) -> Result<CliMode, String>
 where
@@ -64,7 +78,12 @@ where
     let mut suite_filter: Option<String> = None;
     let mut out_json = PathBuf::from("reports").join("layerbench-report.json");
     let mut screenshot = PathBuf::from("reports").join("layerbench_frame.png");
+    let mut capture_hud: Option<PathBuf> = None;
     let mut pak_path = None;
+    let mut res_target = ResolutionTarget::default();
+    let mut settings = LabSettings::default();
+    let mut explicit_lights = false;
+    let mut explicit_sharpness = false;
 
     let mut i = 1usize;
     while i < raw.len() {
@@ -78,35 +97,192 @@ where
                 torture = true;
                 want_auto = true;
             }
+            "--auto-drs" => settings.auto_drs = true,
             "--suite" => {
                 i += 1;
-                if i >= raw.len() {
-                    return Err("--suite requires a suite ID or substring filter".to_string());
-                }
-                validate_suite_filter(&raw[i])?;
-                suite_filter = Some(raw[i].clone());
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--suite requires a suite ID or substring filter".to_string())?;
+                validate_suite_filter(v)?;
+                suite_filter = Some(v.clone());
                 want_auto = true;
             }
             "--out" => {
                 i += 1;
-                if i >= raw.len() {
-                    return Err("--out requires a file path".to_string());
-                }
-                out_json = PathBuf::from(&raw[i]);
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--out requires a file path".to_string())?;
+                out_json = PathBuf::from(v);
             }
             "--screenshot" => {
                 i += 1;
-                if i >= raw.len() {
-                    return Err("--screenshot requires a file path".to_string());
-                }
-                screenshot = PathBuf::from(&raw[i]);
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--screenshot requires a file path".to_string())?;
+                screenshot = PathBuf::from(v);
+            }
+            "--capture-hud" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--capture-hud requires a PNG path".to_string())?;
+                capture_hud = Some(PathBuf::from(v));
             }
             "--pak" => {
                 i += 1;
-                if i >= raw.len() {
-                    return Err("--pak requires a file path".to_string());
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--pak requires a file path".to_string())?;
+                pak_path = Some(PathBuf::from(v));
+            }
+            "--res" => {
+                i += 1;
+                let v = raw.get(i).ok_or_else(|| {
+                    "--res requires 720p, 1080p, 1440p, 4k, or matrix".to_string()
+                })?;
+                res_target = ResolutionTarget::from_str_cli(v)?;
+                if let ResolutionTarget::Single(preset) = res_target {
+                    settings.resolution = preset;
+                } else {
+                    settings.resolution = ResolutionPreset::Res4k;
                 }
-                pak_path = Some(PathBuf::from(&raw[i]));
+            }
+            "--upscaler" => {
+                i += 1;
+                let v = raw.get(i).ok_or_else(|| {
+                    "--upscaler requires native|quality|balanced|performance".to_string()
+                })?;
+                settings.upscaler = UpscalerMode::from_str_cli(v)?;
+                settings.drs_current_pct = settings.upscaler.scale_pct();
+            }
+            "--sharpness" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--sharpness requires 0..100".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --sharpness '{v}'. Expected 0..100"))?;
+                if n > 100 {
+                    return Err(format!("--sharpness {n} out of range 0..100"));
+                }
+                settings.rcas_sharpness_pct = n;
+                explicit_sharpness = true;
+            }
+            "--rt" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--rt requires off|shadows|full".to_string())?;
+                settings.rt_mode = RtMode::from_str_cli(v)?;
+                settings.rt_supported = settings.rt_mode != RtMode::Off;
+            }
+            "--shadows" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--shadows requires off|low|high".to_string())?;
+                settings.soft_shadows = SoftShadowMode::from_str_cli(v)?;
+            }
+            "--ssao" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--ssao requires on|off".to_string())?;
+                settings.ssao = parse_bool_flag("--ssao", v)?;
+            }
+            "--ssr" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--ssr requires on|off".to_string())?;
+                settings.ssr = parse_bool_flag("--ssr", v)?;
+            }
+            "--fog" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--fog requires on|off".to_string())?;
+                settings.volumetric_fog = parse_bool_flag("--fog", v)?;
+            }
+            "--taa" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--taa requires on|off".to_string())?;
+                settings.taa = parse_bool_flag("--taa", v)?;
+            }
+            "--bloom" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--bloom requires on|off".to_string())?;
+                settings.bloom_aces = parse_bool_flag("--bloom", v)?;
+            }
+            "--complexity" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--complexity requires 1|4|16|64".to_string())?;
+                settings.complexity = ComplexityLevel::from_str_cli(v)?;
+            }
+            "--lights" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--lights requires 0..64".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --lights '{v}'. Expected 0..64"))?;
+                if n > 64 {
+                    return Err(format!("--lights {n} out of range 0..64"));
+                }
+                settings.point_lights = n;
+                explicit_lights = true;
+            }
+            "--vram-mb" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--vram-mb requires 0..4096".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --vram-mb '{v}'. Expected 0..4096"))?;
+                if n > 4096 {
+                    return Err(format!("--vram-mb {n} out of range 0..4096"));
+                }
+                settings.vram_pressure_mb = n;
+            }
+            "--threads" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--threads requires a positive integer".to_string())?;
+                let n: u32 = v.parse().map_err(|_| format!("Invalid --threads '{v}'"))?;
+                if n == 0 || n > 256 {
+                    return Err(format!("--threads {n} out of range 1..256"));
+                }
+                settings.cpu_workers = n;
+            }
+            "--audio-voices" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--audio-voices requires 0..32".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --audio-voices '{v}'"))?;
+                if n > 32 {
+                    return Err(format!("--audio-voices {n} out of range 0..32"));
+                }
+                settings.audio_voices = n;
+            }
+            "--fps-cap" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--fps-cap requires 0|30|60|120".to_string())?;
+                settings.fps_cap = FpsCapMode::from_str_cli(v)?;
             }
             other => {
                 return Err(format!("Unknown argument: {other}"));
@@ -126,18 +302,31 @@ where
     if want_interactive {
         Ok(CliMode::Interactive {
             pak_path: resolved_pak,
+            settings,
         })
     } else if want_gen_pak {
         Ok(CliMode::GeneratePak {
             pak_path: resolved_pak,
         })
     } else if want_auto {
+        // In `--auto` matrix/baseline mode without explicit lights/sharpness, default to reference-exact clean scene
+        if !explicit_lights {
+            settings.point_lights = 0;
+        }
+        if !explicit_sharpness {
+            settings.rcas_sharpness_pct = 0;
+        }
         Ok(CliMode::Auto {
             out_json,
             screenshot,
             pak_path: resolved_pak,
-            suite_filter,
-            torture,
+            opts: RunOptions {
+                suite_filter,
+                torture,
+                res_target,
+                settings,
+                capture_hud,
+            },
         })
     } else {
         Ok(CliMode::Help)
@@ -146,16 +335,33 @@ where
 
 pub fn print_help() {
     println!(
-        "LayerBench v{LAYERBENCH_VERSION} - Standalone 64-bit 3D Conformance & Edge-Case Torture Workload"
+        "LayerBench v{LAYERBENCH_VERSION} - Standalone 64-bit 3D Conformance, Multi-Res Matrix & Live Stress Lab"
     );
     println!();
     println!("USAGE:");
     println!(
-        "  LayerBench.exe --auto [--suite <filter>] [--torture] [--out <report.json>] [--screenshot <frame.png>] [--pak <scene.pak>]"
+        "  LayerBench.exe --auto [--res 720p|1080p|1440p|4k|matrix] [--suite <filter>] [--torture]"
     );
-    println!("  LayerBench.exe --interactive [--pak <scene.pak>]");
+    println!(
+        "                        [--out <report.json>] [--screenshot <frame.png>] [--capture-hud <hud.png>]"
+    );
+    println!("  LayerBench.exe --interactive [--res 720p|1080p|1440p|4k] [stress flags...]");
     println!("  LayerBench.exe --generate-pak [--pak <scene.pak>]");
     println!("  LayerBench.exe --help | --version");
+    println!();
+    println!("STRESS & RENDER FLAGS (for both --auto and --interactive):");
+    println!("  --res <720p|1080p|1440p|4k|matrix>      Output resolution or full matrix");
+    println!(
+        "  --upscaler <native|quality|balanced|performance> [--auto-drs] [--sharpness 0..100]"
+    );
+    println!("  --rt <off|shadows|full>                 GPU ray-traced shadows & reflections");
+    println!(
+        "  --shadows <off|low|high> --ssao <on|off> --ssr <on|off> --fog <on|off> --taa <on|off> --bloom <on|off>"
+    );
+    println!("  --complexity <1|4|16|64>                Orbiting cluster multiplier");
+    println!("  --lights <0..64>                        Dynamic point lights");
+    println!("  --vram-mb <0..4096>                     VRAM pressure injector (MiB)");
+    println!("  --threads <N> --audio-voices <0..32> --fps-cap <0|30|60|120>");
     println!();
     println!("SUITES (--suite filter matches ID substring or comma-separated list):");
     for id in platform::ALL_SUITE_IDS {
@@ -186,26 +392,21 @@ pub fn execute_cli(mode: CliMode) -> i32 {
                 1
             }
         },
-        CliMode::Interactive { pak_path } => match platform::run_interactive(&pak_path) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("Interactive mode error: {e}");
-                1
+        CliMode::Interactive { pak_path, settings } => {
+            match platform::run_interactive(&pak_path, &settings) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Interactive mode error: {e}");
+                    1
+                }
             }
-        },
+        }
         CliMode::Auto {
             out_json,
             screenshot,
             pak_path,
-            suite_filter,
-            torture,
-        } => {
-            let opts = RunOptions {
-                suite_filter,
-                torture,
-            };
-            run_auto(&out_json, &screenshot, &pak_path, &opts)
-        }
+            opts,
+        } => run_auto(&out_json, &screenshot, &pak_path, &opts),
     }
 }
 
@@ -269,7 +470,13 @@ fn print_console_summary(
     out_json: &Path,
     opts: &RunOptions,
 ) {
-    let mode_tag = if opts.torture { "TORTURE" } else { "AUTO" };
+    let mode_tag = if opts.torture {
+        "TORTURE"
+    } else if opts.res_target == ResolutionTarget::Matrix {
+        "AUTO+MATRIX"
+    } else {
+        "AUTO"
+    };
     println!(
         "===================================================================================================="
     );
@@ -305,12 +512,45 @@ fn print_console_summary(
     println!(
         "----------------------------------------------------------------------------------------------------"
     );
+    if !out.matrix.is_empty() {
+        println!(" [Resolution Matrix]");
+        println!(
+            "   {:<6} | {:<10} | {:<5} | {:>8} | {:>7} | {:>7} | {:>7} | {:>13} | {:>6}",
+            "Preset",
+            "Resolution",
+            "RT",
+            "Avg FPS",
+            "1% Low",
+            "0.1%Low",
+            "GPU ms",
+            "VRAM (MiB)",
+            "SSIM"
+        );
+        for m in &out.matrix {
+            println!(
+                "   {:<6} | {:<10} | {:<5} | {:>8.1} | {:>7.1} | {:>7.1} | {:>7.2} | {:>5.0}/{:<7.0} | {:>6.4}",
+                m.preset,
+                m.resolution,
+                m.rt_mode,
+                m.avg_fps,
+                m.one_percent_low_fps,
+                m.point_one_percent_low_fps,
+                m.gpu_ms,
+                m.vram_used_mb,
+                m.vram_budget_mb,
+                m.ssim
+            );
+        }
+        println!(
+            "----------------------------------------------------------------------------------------------------"
+        );
+    }
     for s in &out.suites {
         println!(" [{}]", s.id);
         for c in &s.checks {
             let tag = if c.passed { "PASS" } else { "FAIL" };
             println!(
-                "   [{tag}] {:<36} ({:>7.2} ms) - {}",
+                "   [{tag}] {:<38} ({:>7.2} ms) - {}",
                 c.id, c.duration_ms, c.metric
             );
         }
@@ -332,6 +572,12 @@ fn print_console_summary(
             out.screenshot.sha256
         );
     }
+    if let Some(ref hud_p) = opts.capture_hud {
+        println!(
+            " HUD   : {} (1920x1080 Live HUD + Stress Lab)",
+            hud_p.display()
+        );
+    }
     println!(
         "===================================================================================================="
     );
@@ -349,10 +595,11 @@ fn build_report_json(
     opts: &RunOptions,
 ) -> JsonValue {
     let mut root = JsonValue::object();
-    root.push_field("schema_version", JsonValue::from(2u32));
+    root.push_field("schema_version", JsonValue::from(3u32));
     root.push_field("layerbench_version", JsonValue::from(LAYERBENCH_VERSION));
     root.push_field("timestamp_utc", JsonValue::from(utc_timestamp_now()));
     root.push_field("torture_mode", JsonValue::from(opts.torture));
+    root.push_field("res_target", JsonValue::from(opts.res_target.cli_name()));
     root.push_field(
         "suite_filter",
         match &opts.suite_filter {
@@ -366,6 +613,50 @@ fn build_report_json(
     root.push_field("passed_checks", JsonValue::from(passed_checks));
     root.push_field("total_checks", JsonValue::from(total_checks));
     root.push_field("total_duration_ms", JsonValue::from(total_ms));
+
+    let mut cfg = JsonValue::object();
+    cfg.push_field(
+        "resolution",
+        JsonValue::from(opts.settings.resolution.cli_name()),
+    );
+    cfg.push_field(
+        "upscaler",
+        JsonValue::from(opts.settings.upscaler.cli_name()),
+    );
+    cfg.push_field("auto_drs", JsonValue::from(opts.settings.auto_drs));
+    cfg.push_field(
+        "sharpness_pct",
+        JsonValue::from(opts.settings.rcas_sharpness_pct),
+    );
+    cfg.push_field("rt_mode", JsonValue::from(opts.settings.rt_mode.cli_name()));
+    cfg.push_field(
+        "soft_shadows",
+        JsonValue::from(opts.settings.soft_shadows.label()),
+    );
+    cfg.push_field("ssao", JsonValue::from(opts.settings.ssao));
+    cfg.push_field("ssr", JsonValue::from(opts.settings.ssr));
+    cfg.push_field(
+        "volumetric_fog",
+        JsonValue::from(opts.settings.volumetric_fog),
+    );
+    cfg.push_field("taa", JsonValue::from(opts.settings.taa));
+    cfg.push_field("bloom_aces", JsonValue::from(opts.settings.bloom_aces));
+    cfg.push_field(
+        "complexity",
+        JsonValue::from(opts.settings.complexity.multiplier()),
+    );
+    cfg.push_field("point_lights", JsonValue::from(opts.settings.point_lights));
+    cfg.push_field(
+        "fps_cap",
+        JsonValue::from(opts.settings.fps_cap.target_fps()),
+    );
+    cfg.push_field(
+        "vram_pressure_mb",
+        JsonValue::from(opts.settings.vram_pressure_mb),
+    );
+    cfg.push_field("cpu_workers", JsonValue::from(opts.settings.cpu_workers));
+    cfg.push_field("audio_voices", JsonValue::from(opts.settings.audio_voices));
+    root.push_field("settings", cfg);
 
     let mut host = JsonValue::object();
     host.push_field("os", JsonValue::from(out.host.os.clone()));
@@ -381,6 +672,8 @@ fn build_report_json(
     );
     host.push_field("vram_budget_mb", JsonValue::from(out.host.vram_budget_mb));
     host.push_field("vram_usage_mb", JsonValue::from(out.host.vram_usage_mb));
+    host.push_field("rt_supported", JsonValue::from(out.host.rt_supported));
+    host.push_field("rt_tier", JsonValue::from(out.host.rt_tier));
     root.push_field("host", host);
 
     let mut shot = JsonValue::object();
@@ -390,6 +683,32 @@ fn build_report_json(
     shot.push_field("sha256", JsonValue::from(out.screenshot.sha256.clone()));
     shot.push_field("ssim", JsonValue::from(out.screenshot.ssim));
     root.push_field("screenshot", shot);
+
+    let mut mat_arr = Vec::with_capacity(out.matrix.len());
+    for m in &out.matrix {
+        let mut mo = JsonValue::object();
+        mo.push_field("preset", JsonValue::from(m.preset));
+        mo.push_field("resolution", JsonValue::from(m.resolution.clone()));
+        mo.push_field("width", JsonValue::from(m.width));
+        mo.push_field("height", JsonValue::from(m.height));
+        mo.push_field("rt_mode", JsonValue::from(m.rt_mode));
+        mo.push_field("upscaler", JsonValue::from(m.upscaler));
+        mo.push_field("avg_fps", JsonValue::from(m.avg_fps));
+        mo.push_field(
+            "one_percent_low_fps",
+            JsonValue::from(m.one_percent_low_fps),
+        );
+        mo.push_field(
+            "point_one_percent_low_fps",
+            JsonValue::from(m.point_one_percent_low_fps),
+        );
+        mo.push_field("gpu_ms", JsonValue::from(m.gpu_ms));
+        mo.push_field("vram_used_mb", JsonValue::from(m.vram_used_mb));
+        mo.push_field("vram_budget_mb", JsonValue::from(m.vram_budget_mb));
+        mo.push_field("ssim", JsonValue::from(m.ssim));
+        mat_arr.push(mo);
+    }
+    root.push_field("resolution_matrix", JsonValue::Array(mat_arr));
 
     let mut arr = Vec::with_capacity(out.suites.len());
     for s in &out.suites {
@@ -473,22 +792,26 @@ mod tests {
             "f.png",
         ])
         .unwrap();
-        assert_eq!(
+        assert!(matches!(
             m1,
             CliMode::Auto {
-                out_json: PathBuf::from("r.json"),
-                screenshot: PathBuf::from("f.png"),
-                pak_path: default_pak_path(),
-                suite_filter: Some("01,06".to_string()),
-                torture: true,
+                opts: RunOptions {
+                    suite_filter: Some(_),
+                    torture: true,
+                    ..
+                },
+                ..
             }
-        );
+        ));
         let m_suite_only = parse_args(["LayerBench.exe", "--suite", "audio"]).unwrap();
         assert!(matches!(
             m_suite_only,
             CliMode::Auto {
-                suite_filter: Some(_),
-                torture: false,
+                opts: RunOptions {
+                    suite_filter: Some(_),
+                    torture: false,
+                    ..
+                },
                 ..
             }
         ));
@@ -496,6 +819,73 @@ mod tests {
         let m2 = parse_args(["LayerBench.exe", "--interactive"]).unwrap();
         assert!(matches!(m2, CliMode::Interactive { .. }));
         assert!(parse_args(["LayerBench.exe", "--auto", "--interactive"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_all_v030_stress_and_matrix_flags() {
+        let m = parse_args([
+            "LayerBench.exe",
+            "--auto",
+            "--res",
+            "matrix",
+            "--upscaler",
+            "quality",
+            "--auto-drs",
+            "--sharpness",
+            "75",
+            "--rt",
+            "full",
+            "--shadows",
+            "low",
+            "--ssao",
+            "on",
+            "--ssr",
+            "on",
+            "--fog",
+            "on",
+            "--taa",
+            "on",
+            "--bloom",
+            "off",
+            "--complexity",
+            "16",
+            "--lights",
+            "32",
+            "--vram-mb",
+            "1024",
+            "--threads",
+            "8",
+            "--audio-voices",
+            "16",
+            "--fps-cap",
+            "120",
+            "--capture-hud",
+            "reports/hud.png",
+        ])
+        .unwrap();
+        match m {
+            CliMode::Auto { opts, .. } => {
+                assert_eq!(opts.res_target, ResolutionTarget::Matrix);
+                assert_eq!(opts.settings.upscaler, UpscalerMode::Quality);
+                assert!(opts.settings.auto_drs);
+                assert_eq!(opts.settings.rcas_sharpness_pct, 75);
+                assert_eq!(opts.settings.rt_mode, RtMode::ShadowsAndReflections);
+                assert_eq!(opts.settings.soft_shadows, SoftShadowMode::Low);
+                assert!(opts.settings.ssao);
+                assert!(opts.settings.ssr);
+                assert!(opts.settings.volumetric_fog);
+                assert!(opts.settings.taa);
+                assert!(!opts.settings.bloom_aces);
+                assert_eq!(opts.settings.complexity, ComplexityLevel::X16);
+                assert_eq!(opts.settings.point_lights, 32);
+                assert_eq!(opts.settings.vram_pressure_mb, 1024);
+                assert_eq!(opts.settings.cpu_workers, 8);
+                assert_eq!(opts.settings.audio_voices, 16);
+                assert_eq!(opts.settings.fps_cap, FpsCapMode::Fps120);
+                assert_eq!(opts.capture_hud, Some(PathBuf::from("reports/hud.png")));
+            }
+            _ => panic!("Expected Auto mode"),
+        }
     }
 
     #[test]

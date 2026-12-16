@@ -1249,6 +1249,986 @@ float4 PS_MipProbe(OutV i) : SV_TARGET
 }
 "#;
 
+/// Downsamples an RGBA8 image by exact integer box filtering (used for 720p/1080p/1440p/4K -> 640x360 SSIM).
+pub fn downsample_rgba_box(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let sw = src_w as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let bx = (src_w / dst_w).max(1) as usize;
+    let by = (src_h / dst_h).max(1) as usize;
+    let area = (bx * by) as u32;
+    let mut out = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let sy0 = (dy * by).min(src_h as usize - 1);
+        for dx in 0..dw {
+            let sx0 = (dx * bx).min(sw - 1);
+            let mut acc = [0u32; 4];
+            for oy in 0..by {
+                let sy = (sy0 + oy).min(src_h as usize - 1);
+                for ox in 0..bx {
+                    let sx = (sx0 + ox).min(sw - 1);
+                    let idx = (sy * sw + sx) * 4;
+                    acc[0] += src[idx] as u32;
+                    acc[1] += src[idx + 1] as u32;
+                    acc[2] += src[idx + 2] as u32;
+                    acc[3] += src[idx + 3] as u32;
+                }
+            }
+            let di = (dy * dw + dx) * 4;
+            out[di] = ((acc[0] + area / 2) / area) as u8;
+            out[di + 1] = ((acc[1] + area / 2) / area) as u8;
+            out[di + 2] = ((acc[2] + area / 2) / area) as u8;
+            out[di + 3] = ((acc[3] + area / 2) / area) as u8;
+        }
+    }
+    out
+}
+
+/// Extended per-draw constant buffer for the v0.3.0 multi-pass render graph (432 bytes <= 512 CB stride).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct FrameConstantsV3 {
+    pub model: [f32; 16],
+    pub view_proj: [f32; 16],
+    pub light_vp: [f32; 16],
+    pub inv_view_proj: [f32; 16],
+    pub cam_pos: [f32; 4],
+    pub cam_forward: [f32; 4],
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
+    /// `[tan_half_fov, aspect, shadow_texel, exposure]`
+    pub render_params: [f32; 4],
+    pub sun_dir: [f32; 4],
+    /// `[out_w, out_h, render_w, render_h]`
+    pub viewport_params: [f32; 4],
+    /// `[scale_u, scale_v, rcas_sharpness, anim_time]`
+    pub scale_params: [f32; 4],
+    /// `[shadow_mode, rt_mode, ssao_on, ssr_on]`
+    pub fx_flags: [u32; 4],
+    /// `[fog_on, taa_on, bloom_aces_on, light_count]`
+    pub fx_flags2: [u32; 4],
+    /// `[rt_prim_count, use_instancing, frame_index, blur_axis]`
+    pub extra_flags: [u32; 4],
+}
+
+/// GPU instanced cluster transform & color tint (`1x/4x/16x/64x` complexity).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct InstanceData {
+    pub model: [f32; 16],
+    pub tint: [f32; 4],
+}
+
+/// GPU dynamic point light (`2..64` lights).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct PointLightGpu {
+    pub pos_radius: [f32; 4],
+    pub color_intensity: [f32; 4],
+}
+
+/// GPU analytical primitive used for real-time ray-traced shadows and reflections.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct RtPrimitiveGpu {
+    /// Sphere: `(cx, cy, cz, radius)`; Box: `(cx, cy, cz, 0)`
+    pub center_radius: [f32; 4],
+    /// `(hx, hy, hz, kind)` where `kind == 0.0` sphere, `1.0` box
+    pub extents_kind: [f32; 4],
+    /// `(r, g, b, metalness)`
+    pub albedo_metal: [f32; 4],
+}
+
+const HALTON_2: [f32; 8] = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625];
+const HALTON_3: [f32; 8] = [
+    1.0 / 3.0,
+    2.0 / 3.0,
+    1.0 / 9.0,
+    4.0 / 9.0,
+    7.0 / 9.0,
+    2.0 / 9.0,
+    5.0 / 9.0,
+    8.0 / 9.0,
+];
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_frame_constants_v3(
+    out_w: u32,
+    out_h: u32,
+    render_w: u32,
+    render_h: u32,
+    cam: &CameraParams,
+    model: Mat4,
+    settings: &crate::lab::LabSettings,
+    frame_index: u32,
+    rt_prim_count: u32,
+    use_instancing: bool,
+    blur_axis: u32,
+) -> FrameConstantsV3 {
+    let fov_y = 44.0f32.to_radians();
+    let aspect = (out_w.max(1) as f32) / (out_h.max(1) as f32);
+    let (eye, forward, right, up) = cam.basis();
+    let view = Mat4::look_at_lh(eye, cam.target, Vec3::new(0.0, 1.0, 0.0));
+    let mut proj = Mat4::perspective_lh(fov_y, aspect, 0.1, 80.0);
+    if settings.taa {
+        let j_idx = (frame_index as usize) % 8;
+        let jx = (HALTON_2[j_idx] - 0.5) * 2.0 / (render_w.max(1) as f32);
+        let jy = (HALTON_3[j_idx] - 0.5) * 2.0 / (render_h.max(1) as f32);
+        proj.cols[2][0] += jx;
+        proj.cols[2][1] += jy;
+    }
+    let vp = proj.mul_mat4(view);
+    let inv_vp = vp.inverse();
+
+    let sun_dir = Vec3::new(-0.52, 0.76, -0.39).normalized();
+    let light_eye = sun_dir * 16.5;
+    let light_view = Mat4::look_at_lh(
+        light_eye,
+        Vec3::new(0.0, 0.8, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let light_proj = Mat4::ortho_lh(-9.5, 9.5, -9.5, 9.5, 1.0, 34.0);
+    let light_vp = light_proj.mul_mat4(light_view);
+
+    FrameConstantsV3 {
+        model: model.to_flat_array(),
+        view_proj: vp.to_flat_array(),
+        light_vp: light_vp.to_flat_array(),
+        inv_view_proj: inv_vp.to_flat_array(),
+        cam_pos: [eye.x, eye.y, eye.z, 1.0],
+        cam_forward: [forward.x, forward.y, forward.z, 0.0],
+        cam_right: [right.x, right.y, right.z, 0.0],
+        cam_up: [up.x, up.y, up.z, 0.0],
+        render_params: [
+            (fov_y * 0.5).tan(),
+            aspect,
+            1.0 / (SHADOW_SIZE as f32),
+            1.08,
+        ],
+        sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
+        viewport_params: [
+            out_w.max(1) as f32,
+            out_h.max(1) as f32,
+            render_w.max(1) as f32,
+            render_h.max(1) as f32,
+        ],
+        scale_params: [
+            (render_w.max(1) as f32) / (out_w.max(1) as f32),
+            (render_h.max(1) as f32) / (out_h.max(1) as f32),
+            (settings.rcas_sharpness_pct as f32) / 100.0,
+            cam.anim_time,
+        ],
+        fx_flags: [
+            settings.soft_shadows.code(),
+            settings.rt_mode.code(),
+            u32::from(settings.ssao),
+            u32::from(settings.ssr),
+        ],
+        fx_flags2: [
+            u32::from(settings.volumetric_fog),
+            u32::from(settings.taa),
+            u32::from(settings.bloom_aces),
+            settings.point_lights.min(64),
+        ],
+        extra_flags: [
+            rt_prim_count,
+            u32::from(use_instancing),
+            frame_index,
+            blur_axis,
+        ],
+    }
+}
+
+/// Builds orbiting geometric cluster instances for `4x / 16x / 64x` complexity stress.
+pub fn build_complexity_instances(extra_count: u32, anim_time: f32) -> Vec<InstanceData> {
+    let mut out = Vec::with_capacity(extra_count as usize);
+    for i in 0..extra_count {
+        let tier = i / 18;
+        let angle = (i as f32) * 0.618_034 * std::f32::consts::TAU
+            + anim_time * (0.28 + 0.05 * (tier as f32));
+        let radius = 3.2 + ((i % 7) as f32) * 0.55 + (tier as f32) * 0.28;
+        let height =
+            1.0 + ((i % 5) as f32) * 0.55 + (anim_time * 1.1 + i as f32 * 0.4).sin() * 0.16;
+        let sc = (0.28 - (tier as f32) * 0.008).clamp(0.10, 0.30);
+        let pos = Vec3::new(angle.cos() * radius, height, angle.sin() * radius);
+        let m = Mat4::translation(pos)
+            .mul_mat4(Mat4::rotation_y(angle * 1.4))
+            .mul_mat4(Mat4::rotation_x((i as f32) * 0.45 + anim_time * 0.8))
+            .mul_mat4(Mat4::scale(Vec3::new(sc, sc, sc)));
+        let hue = (i % 6) as usize;
+        let palette = [
+            [1.0, 0.82, 0.48, 1.0],
+            [0.46, 0.84, 1.0, 1.0],
+            [0.98, 0.58, 0.38, 1.0],
+            [0.52, 0.94, 0.70, 1.0],
+            [0.92, 0.72, 0.98, 1.0],
+            [1.0, 0.92, 0.74, 1.0],
+        ];
+        out.push(InstanceData {
+            model: m.to_flat_array(),
+            tint: palette[hue],
+        });
+    }
+    out
+}
+
+/// Builds up to 64 orbiting dynamic point lights for the GPU PBR light loop.
+pub fn build_point_lights(count: u32, anim_time: f32) -> Vec<PointLightGpu> {
+    let n = count.min(64) as usize;
+    let mut lights = Vec::with_capacity(64);
+    let palette = [
+        [1.0, 0.68, 0.28],
+        [0.28, 0.76, 1.0],
+        [0.34, 0.96, 0.62],
+        [1.0, 0.38, 0.52],
+    ];
+    for i in 0..64usize {
+        if i >= n {
+            lights.push(PointLightGpu {
+                pos_radius: [0.0, -100.0, 0.0, 0.1],
+                color_intensity: [0.0; 4],
+            });
+            continue;
+        }
+        let ring = i / 8;
+        let ang = (i as f32) * (std::f32::consts::TAU / 8.0)
+            + (ring as f32) * 0.39
+            + anim_time * (0.65 + (ring as f32) * 0.15);
+        let rad = 2.4 + (ring as f32) * 0.85;
+        let y = 1.05 + ((i % 4) as f32) * 0.65 + (anim_time * 1.5 + i as f32).sin() * 0.22;
+        let c = palette[i % palette.len()];
+        let intensity = 6.5 / ((n as f32).sqrt().max(1.0) * 0.55);
+        lights.push(PointLightGpu {
+            pos_radius: [ang.cos() * rad, y, ang.sin() * rad, 4.8],
+            color_intensity: [c[0], c[1], c[2], intensity],
+        });
+    }
+    lights
+}
+
+/// Builds analytical scene ray-tracing primitives matching the architectural pillars, plinth, and orbiting core.
+pub fn build_rt_primitives(anim_time: f32) -> Vec<RtPrimitiveGpu> {
+    let mut prims = Vec::with_capacity(24);
+    let lift_y = 2.08 + (anim_time * 1.4).sin() * 0.10;
+    // Central crystal & bronze core sphere
+    prims.push(RtPrimitiveGpu {
+        center_radius: [0.0, lift_y, 0.0, 0.72],
+        extents_kind: [0.0, 0.0, 0.0, 0.0],
+        albedo_metal: [0.88, 0.72, 0.42, 0.92],
+    });
+    // Central pedestal box
+    prims.push(RtPrimitiveGpu {
+        center_radius: [0.0, 0.58, 0.0, 0.0],
+        extents_kind: [0.95, 0.58, 0.95, 1.0],
+        albedo_metal: [0.74, 0.64, 0.52, 0.05],
+    });
+    // Colonnade pillars (8 cylindrical-approx boxes around radius 5.4)
+    for i in 0..8 {
+        let a = (i as f32) * (std::f32::consts::TAU / 8.0);
+        let px = a.cos() * 5.4;
+        let pz = a.sin() * 5.4;
+        prims.push(RtPrimitiveGpu {
+            center_radius: [px, 1.9, pz, 0.0],
+            extents_kind: [0.36, 1.9, 0.36, 1.0],
+            albedo_metal: [0.80, 0.72, 0.62, 0.08],
+        });
+    }
+    // Orbiting reflective spheres around the crystal
+    for j in 0..4 {
+        let a = anim_time * 0.55 + (j as f32) * std::f32::consts::FRAC_PI_2;
+        prims.push(RtPrimitiveGpu {
+            center_radius: [
+                a.cos() * 1.95,
+                lift_y + 0.15 * (a * 2.0).sin(),
+                a.sin() * 1.95,
+                0.28,
+            ],
+            extents_kind: [0.0, 0.0, 0.0, 0.0],
+            albedo_metal: [0.92, 0.76, 0.46, 0.95],
+        });
+    }
+    prims
+}
+
+/// Complete v0.3.0 HLSL shader suite (`vs_5_0` / `ps_5_0`) powering PBR, RT shadows+reflections,
+/// 64 point lights, SSAO, SSR, Volumetric Light-Shaft Fog, TAA, Bloom, EASU+RCAS upscaling, and HUD overlay.
+pub const SCENE_V3_HLSL_SOURCE: &str = r#"
+cbuffer FrameCB : register(b0)
+{
+    row_major float4x4 u_model;
+    row_major float4x4 u_view_proj;
+    row_major float4x4 u_light_vp;
+    row_major float4x4 u_inv_view_proj;
+    float4 u_cam_pos;
+    float4 u_cam_forward;
+    float4 u_cam_right;
+    float4 u_cam_up;
+    float4 u_render_params;   // tan_half_fov, aspect, shadow_texel, exposure
+    float4 u_sun_dir;
+    float4 u_viewport_params; // out_w, out_h, render_w, render_h
+    float4 u_scale_params;    // scale_u, scale_v, rcas_sharpness, anim_time
+    uint4  u_fx;              // shadow_mode, rt_mode, ssao_on, ssr_on
+    uint4  u_fx2;             // fog_on, taa_on, bloom_aces_on, light_count
+    uint4  u_extra;           // rt_prim_count, use_instancing, frame_index, blur_axis
+};
+
+struct InstanceData
+{
+    row_major float4x4 model;
+    float4 tint;
+};
+
+struct RtPrimitiveGpu
+{
+    float4 center_radius;
+    float4 extents_kind;
+    float4 albedo_metal;
+};
+
+struct PointLightGpu
+{
+    float4 pos_radius;
+    float4 color_intensity;
+};
+
+Texture2D<float4> tex_slot0 : register(t0);
+Texture2D<float4> tex_slot1 : register(t1);
+Texture2D<float4> tex_slot2 : register(t2);
+Texture2D<float4> tex_slot3 : register(t3);
+Texture2D<float>  tex_slot4 : register(t4);
+StructuredBuffer<InstanceData>   buf_instances : register(t5);
+StructuredBuffer<RtPrimitiveGpu> buf_rt_prims  : register(t6);
+StructuredBuffer<PointLightGpu>  buf_lights    : register(t7);
+
+SamplerState samp_linear : register(s0);
+SamplerState samp_point  : register(s1);
+
+struct VSInput
+{
+    float3 pos      : POSITION;
+    float3 normal   : NORMAL;
+    float2 uv       : TEXCOORD0;
+    float4 color    : COLOR0;
+    float4 material : TEXCOORD1;
+};
+
+struct QuadOut
+{
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+    float2 ndc : TEXCOORD1;
+};
+
+QuadOut VS_Quad(uint vid : SV_VertexID)
+{
+    float2 p;
+    p.x = (vid == 2) ? 3.0f : -1.0f;
+    p.y = (vid == 1) ? 3.0f : -1.0f;
+    QuadOut o;
+    o.pos = float4(p, 1.0f, 1.0f);
+    o.ndc = p;
+    o.uv = float2(p.x * 0.5f + 0.5f, -p.y * 0.5f + 0.5f);
+    return o;
+}
+
+float3 AcesFilmic(float3 x)
+{
+    float a = 2.51f;
+    float b = 0.03f;
+    float c = 2.43f;
+    float d = 0.59f;
+    float e = 0.14f;
+    x = clamp(x, 0.0f, 1.0e6f);
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float3 LinearToSrgb(float3 c)
+{
+    c = saturate(c);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(max(c, 1e-6f), 1.0f / 2.4f) - 0.055f;
+    return lerp(lo, hi, step(0.0031308f, c));
+}
+
+float3 EvalSkyLinear(float3 rd, float3 sun_dir)
+{
+    float h = clamp(rd.y, -0.2f, 1.0f);
+    float3 zenith = float3(0.10f, 0.30f, 0.64f);
+    float3 mid_sky = float3(0.32f, 0.60f, 0.88f);
+    float3 horizon = float3(0.96f, 0.74f, 0.50f);
+    float t_mid = smoothstep(0.02f, 0.22f, max(h, 0.0f));
+    float3 base_sky = lerp(mid_sky, zenith, t_mid);
+    float t_hor = pow(1.0f - saturate(h * 5.0f), 2.0f);
+    float3 col = lerp(base_sky, horizon, t_hor);
+
+    float sdot = max(dot(rd, sun_dir), 0.0f);
+    float halo = pow(sdot, 10.0f) * 0.42f + pow(sdot, 180.0f) * 1.45f;
+    col += float3(1.0f, 0.84f, 0.58f) * halo;
+    return col;
+}
+
+struct SkyMRT
+{
+    float4 hdr  : SV_TARGET0;
+    float4 gbuf : SV_TARGET1;
+};
+
+SkyMRT PS_Sky_HDR(QuadOut i)
+{
+    float tan_fov = u_render_params.x;
+    float aspect = u_render_params.y;
+    float3 rd = normalize(
+        u_cam_forward.xyz
+        + i.ndc.x * tan_fov * aspect * u_cam_right.xyz
+        + i.ndc.y * tan_fov * u_cam_up.xyz
+    );
+    float3 sky = EvalSkyLinear(rd, normalize(u_sun_dir.xyz));
+    SkyMRT o;
+    o.hdr = float4(sky, 1.0f);
+    o.gbuf = float4(0.5f, 0.5f, 1.0f, 0.0f);
+    return o;
+}
+
+float4 VS_Shadow_V3(VSInput v, uint inst_id : SV_InstanceID) : SV_POSITION
+{
+    row_major float4x4 m = (u_extra.y != 0u) ? buf_instances[inst_id].model : u_model;
+    float4 world = mul(float4(v.pos, 1.0f), m);
+    return mul(world, u_light_vp);
+}
+
+struct SceneOut
+{
+    float4 pos       : SV_POSITION;
+    float3 world_pos : TEXCOORD0;
+    float3 normal    : TEXCOORD1;
+    float2 uv        : TEXCOORD2;
+    float4 color     : COLOR0;
+    float4 material  : TEXCOORD3;
+};
+
+SceneOut VS_Scene_V3(VSInput v, uint inst_id : SV_InstanceID)
+{
+    SceneOut o;
+    row_major float4x4 m = (u_extra.y != 0u) ? buf_instances[inst_id].model : u_model;
+    float4 tint = (u_extra.y != 0u) ? buf_instances[inst_id].tint : float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float4 world = mul(float4(v.pos, 1.0f), m);
+    o.pos = mul(world, u_view_proj);
+    o.world_pos = world.xyz;
+    o.normal = normalize(mul(float4(v.normal, 0.0f), m).xyz);
+    o.uv = v.uv;
+    o.color = v.color * tint;
+    o.material = v.material;
+    return o;
+}
+
+float SampleShadowMode(float3 world_pos, float3 normal, float3 sun_dir, uint mode)
+{
+    if (mode == 0u)
+        return 1.0f;
+    float3 biased_pos = world_pos + normal * 0.022f;
+    float4 lclip = mul(float4(biased_pos, 1.0f), u_light_vp);
+    float3 ndc = lclip.xyz / max(lclip.w, 1e-5f);
+    float2 suv = float2(ndc.x * 0.5f + 0.5f, -ndc.y * 0.5f + 0.5f);
+    if (suv.x < 0.001f || suv.x > 0.999f || suv.y < 0.001f || suv.y > 0.999f || ndc.z >= 1.0f)
+        return 1.0f;
+
+    float ndotl = max(dot(normal, sun_dir), 0.0f);
+    float depth_bias = lerp(0.0028f, 0.0009f, ndotl);
+    float cmp_z = ndc.z - depth_bias;
+
+    if (mode == 1u)
+    {
+        float d = tex_slot4.SampleLevel(samp_point, suv, 0.0f);
+        return (cmp_z <= d) ? 1.0f : 0.0f;
+    }
+
+    float texel = u_render_params.z * 1.35f;
+    float lit = 0.0f;
+    [unroll]
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            float d = tex_slot4.SampleLevel(samp_point, suv + float2(dx, dy) * texel, 0.0f);
+            lit += (cmp_z <= d) ? 1.0f : 0.0f;
+        }
+    }
+    return lit / 9.0f;
+}
+
+float IntersectSphere(float3 ro, float3 rd, float3 center, float radius)
+{
+    float3 oc = ro - center;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - radius * radius;
+    float h = b * b - c;
+    if (h < 0.0f) return -1.0f;
+    float s = sqrt(h);
+    float t0 = -b - s;
+    if (t0 > 0.005f) return t0;
+    float t1 = -b + s;
+    return (t1 > 0.005f) ? t1 : -1.0f;
+}
+
+float IntersectBox(float3 ro, float3 rd, float3 center, float3 ext, out float3 out_n)
+{
+    out_n = float3(0.0f, 1.0f, 0.0f);
+    float3 safe_rd = float3(
+        abs(rd.x) > 1e-5f ? rd.x : 1e-5f,
+        abs(rd.y) > 1e-5f ? rd.y : 1e-5f,
+        abs(rd.z) > 1e-5f ? rd.z : 1e-5f
+    );
+    float3 inv_rd = 1.0f / safe_rd;
+    float3 rel = ro - center;
+    float3 t0 = (-ext - rel) * inv_rd;
+    float3 t1 = (ext - rel) * inv_rd;
+    float3 tmin3 = min(t0, t1);
+    float3 tmax3 = max(t0, t1);
+    float t_near = max(max(tmin3.x, tmin3.y), tmin3.z);
+    float t_far = min(min(tmax3.x, tmax3.y), tmax3.z);
+    if (t_near > t_far || t_far < 0.005f) return -1.0f;
+    float t = (t_near > 0.005f) ? t_near : t_far;
+    if (tmin3.x > tmin3.y && tmin3.x > tmin3.z) out_n = float3(-sign(rd.x), 0.0f, 0.0f);
+    else if (tmin3.y > tmin3.z) out_n = float3(0.0f, -sign(rd.y), 0.0f);
+    else out_n = float3(0.0f, 0.0f, -sign(rd.z));
+    return t;
+}
+
+float TraceRtShadow(float3 ro, float3 rd)
+{
+    uint n = min(u_extra.x, 32u);
+    float occ = 1.0f;
+    for (uint i = 0u; i < n; i++)
+    {
+        RtPrimitiveGpu p = buf_rt_prims[i];
+        float hit_t = -1.0f;
+        float3 dummy_n;
+        if (p.extents_kind.w < 0.5f)
+            hit_t = IntersectSphere(ro, rd, p.center_radius.xyz, p.center_radius.w);
+        else
+            hit_t = IntersectBox(ro, rd, p.center_radius.xyz, p.extents_kind.xyz, dummy_n);
+        if (hit_t > 0.005f && hit_t < 24.0f)
+            return 0.06f;
+    }
+    return occ;
+}
+
+float3 TraceRtReflection(float3 ro, float3 rd, float3 sun_dir)
+{
+    uint n = min(u_extra.x, 32u);
+    float best_t = 1e9f;
+    float3 hit_col = float3(0.0f, 0.0f, 0.0f);
+    float3 hit_n = float3(0.0f, 1.0f, 0.0f);
+    float hit_metal = 0.0f;
+    bool hit = false;
+
+    // Ground plane y = 0 intersection
+    if (rd.y < -0.002f)
+    {
+        float tg = -ro.y / rd.y;
+        if (tg > 0.01f && tg < 26.0f)
+        {
+            float3 gp = ro + rd * tg;
+            if (abs(gp.x) < 11.0f && abs(gp.z) < 11.0f)
+            {
+                best_t = tg;
+                int tx = (int)floor(gp.x * 0.5f);
+                int tz = (int)floor(gp.z * 0.5f);
+                float chk = (((tx + tz) & 1) == 0) ? 1.0f : 0.0f;
+                hit_col = lerp(float3(0.32f, 0.16f, 0.10f), float3(0.58f, 0.42f, 0.25f), chk);
+                hit_n = float3(0.0f, 1.0f, 0.0f);
+                hit_metal = 0.08f;
+                hit = true;
+            }
+        }
+    }
+
+    for (uint i = 0u; i < n; i++)
+    {
+        RtPrimitiveGpu p = buf_rt_prims[i];
+        float3 bn;
+        float t = (p.extents_kind.w < 0.5f)
+            ? IntersectSphere(ro, rd, p.center_radius.xyz, p.center_radius.w)
+            : IntersectBox(ro, rd, p.center_radius.xyz, p.extents_kind.xyz, bn);
+        if (t > 0.005f && t < best_t)
+        {
+            best_t = t;
+            float3 hp = ro + rd * t;
+            hit_n = (p.extents_kind.w < 0.5f) ? normalize(hp - p.center_radius.xyz) : bn;
+            hit_col = p.albedo_metal.rgb;
+            hit_metal = p.albedo_metal.w;
+            hit = true;
+        }
+    }
+
+    if (!hit)
+        return EvalSkyLinear(rd, sun_dir);
+
+    float ndotl = max(dot(hit_n, sun_dir), 0.0f);
+    float3 direct = hit_col * (0.28f + 1.45f * ndotl);
+    if (hit_metal > 0.5f)
+        direct += EvalSkyLinear(reflect(rd, hit_n), sun_dir) * 0.45f;
+    return direct;
+}
+
+float DistributionGGX(float ndoth, float rough)
+{
+    float a = max(rough * rough, 0.04f);
+    float a2 = a * a;
+    float denom = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
+    return a2 / (3.14159265f * denom * denom + 1e-5f);
+}
+
+float GeometrySchlickGGX(float ndotv, float rough)
+{
+    float r = rough + 1.0f;
+    float k = (r * r) / 8.0f;
+    return ndotv / (ndotv * (1.0f - k) + k + 1e-5f);
+}
+
+float3 EvalPBR(float3 n, float3 v, float3 l, float3 radiance, float3 albedo, float metal, float rough)
+{
+    float3 h = normalize(v + l);
+    float ndotl = max(dot(n, l), 0.0f);
+    float ndotv = max(dot(n, v), 0.001f);
+    float ndoth = max(dot(n, h), 0.0f);
+    float hdotv = max(dot(h, v), 0.0f);
+
+    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), albedo, metal);
+    float3 F = f0 + (1.0f - f0) * pow(1.0f - hdotv, 5.0f);
+    float NDF = DistributionGGX(ndoth, rough);
+    float G = GeometrySchlickGGX(ndotv, rough) * GeometrySchlickGGX(ndotl, rough);
+    float3 spec = (NDF * G * F) / (4.0f * ndotv * ndotl + 1e-4f);
+    float3 kd = (1.0f - F) * (1.0f - metal);
+    return (kd * albedo / 3.14159265f + spec) * radiance * ndotl;
+}
+
+SkyMRT PS_Scene_HDR(SceneOut i)
+{
+    float3 N = normalize(i.normal);
+    float3 V = normalize(u_cam_pos.xyz - i.world_pos);
+    float3 sun_dir = normalize(u_sun_dir.xyz);
+    float3 rim_dir = normalize(float3(-0.72f, 0.35f, 0.60f));
+
+    float metal = i.material.x;
+    float rough = i.material.y;
+    float mat_kind = i.material.z;
+
+    float3 albedo = i.color.rgb;
+    if (mat_kind < 0.5f)
+    {
+        float4 t_alb = tex_slot0.SampleLevel(samp_linear, i.uv, 0.0f);
+        float4 t_nrm = tex_slot1.SampleLevel(samp_linear, i.uv, 0.0f);
+        int tx = (int)floor(i.world_pos.x * 0.5f);
+        int tz = (int)floor(i.world_pos.z * 0.5f);
+        float checker = (((tx + tz) & 1) == 0) ? 1.0f : 0.0f;
+        float3 tile_warm = float3(0.84f, 0.72f, 0.56f);
+        float3 tile_terra = float3(0.66f, 0.45f, 0.34f);
+        albedo = lerp(tile_terra, tile_warm, checker) * t_alb.rgb;
+        float3 tn = t_nrm.xyz * 2.0f - 1.0f;
+        N = normalize(N + float3(tn.x, 0.0f, tn.y) * 0.22f);
+    }
+    else if (mat_kind < 1.5f)
+    {
+        albedo *= tex_slot0.SampleLevel(samp_linear, i.uv, 0.0f).rgb;
+    }
+    else if (mat_kind < 2.5f)
+    {
+        albedo *= tex_slot2.SampleLevel(samp_linear, i.uv, 0.0f).rgb;
+        float3 tn = tex_slot3.SampleLevel(samp_linear, i.uv, 0.0f).xyz * 2.0f - 1.0f;
+        N = normalize(N + float3(tn.x, tn.y, 0.0f) * 0.14f);
+    }
+
+    float3 lin_albedo = pow(max(albedo, 0.001f), 2.1f);
+    float shadow = SampleShadowMode(i.world_pos, N, sun_dir, u_fx.x);
+    if (u_fx.y >= 1u)
+    {
+        float rt_sh = TraceRtShadow(i.world_pos + N * 0.03f, sun_dir);
+        shadow = min(shadow, rt_sh);
+    }
+
+    float3 direct_sun = EvalPBR(N, V, sun_dir, float3(3.15f, 2.75f, 2.25f), lin_albedo, metal, rough) * shadow;
+    float3 direct_rim = EvalPBR(N, V, rim_dir, float3(1.15f, 0.65f, 0.42f), lin_albedo, metal, rough);
+
+    // Dynamic Point Lights (2..64)
+    uint l_count = min(u_fx2.w, 64u);
+    float3 point_acc = float3(0.0f, 0.0f, 0.0f);
+    for (uint li = 0u; li < l_count; li++)
+    {
+        PointLightGpu pl = buf_lights[li];
+        float3 to_l = pl.pos_radius.xyz - i.world_pos;
+        float d2 = dot(to_l, to_l);
+        float rad = max(pl.pos_radius.w, 0.1f);
+        if (d2 < rad * rad)
+        {
+            float d = sqrt(max(d2, 1e-4f));
+            float atten = pow(saturate(1.0f - d / rad), 2.0f) / (1.0f + 0.35f * d2);
+            point_acc += EvalPBR(N, V, to_l / d, pl.color_intensity.rgb * pl.color_intensity.w, lin_albedo, metal, rough) * atten;
+        }
+    }
+
+    float hemi = N.y * 0.5f + 0.5f;
+    float3 sky_amb = lerp(float3(0.24f, 0.16f, 0.12f), float3(0.24f, 0.40f, 0.62f), hemi);
+    float3 R = reflect(-V, N);
+    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), lin_albedo, metal);
+    float3 env_col = (u_fx.y >= 2u && (metal > 0.15f || rough < 0.52f))
+        ? TraceRtReflection(i.world_pos + N * 0.03f, R, sun_dir)
+        : EvalSkyLinear(R, sun_dir);
+    float3 env_spec = env_col * f0 * (1.0f - rough * 0.72f);
+    float3 ambient = sky_amb * lin_albedo * (1.0f - metal * 0.55f) * 0.62f + env_spec * 0.55f;
+
+    float3 hdr = direct_sun + direct_rim + point_acc + ambient;
+
+    float dist = length(u_cam_pos.xyz - i.world_pos);
+    float fog = 1.0f - exp(-max(dist - 6.0f, 0.0f) * 0.022f);
+    hdr = lerp(hdr, float3(0.76f, 0.60f, 0.46f), saturate(fog) * 0.45f);
+
+    SkyMRT o;
+    o.hdr = float4(hdr, 1.0f);
+    o.gbuf = float4(N * 0.5f + 0.5f, saturate((1.0f - rough) * (0.28f + 0.72f * metal)));
+    return o;
+}
+
+float3 ReconstructWorldPos(float2 ndc, float depth)
+{
+    float4 clip = float4(ndc, depth, 1.0f);
+    float4 world = mul(clip, u_inv_view_proj);
+    return world.xyz / max(abs(world.w), 1e-5f);
+}
+
+// PostFX pass: t0=scene_hdr, t1=scene_gbuf, t2=scene_depth, t3=shadow_map
+float4 PS_PostFX(QuadOut i) : SV_TARGET
+{
+    float2 out_dim = max(u_viewport_params.xy, float2(64.0f, 64.0f));
+    float2 min_uv = float2(0.5f, 0.5f) / out_dim;
+    float2 max_uv = max(u_scale_params.xy - min_uv, min_uv);
+    float2 uv = clamp(i.uv * u_scale_params.xy, min_uv, max_uv);
+
+    float3 hdr = tex_slot0.SampleLevel(samp_linear, uv, 0.0f).rgb;
+    float4 gbuf = tex_slot1.SampleLevel(samp_point, uv, 0.0f);
+    float depth = tex_slot2.SampleLevel(samp_point, uv, 0.0f).r;
+
+    // 1. SSAO
+    if (u_fx.z != 0u && depth < 0.9999f)
+    {
+        float2 px_step = (1.0f / out_dim) * 3.5f;
+        float occ = 0.0f;
+        float2 dirs[8] = {
+            float2(1.0f, 0.0f), float2(-1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, -1.0f),
+            float2(0.707f, 0.707f), float2(-0.707f, 0.707f), float2(0.707f, -0.707f), float2(-0.707f, -0.707f)
+        };
+        [unroll]
+        for (int k = 0; k < 8; k++)
+        {
+            float2 suv = clamp(uv + dirs[k] * px_step * (1.0f + (k % 2) * 0.85f), min_uv, max_uv);
+            float sd = tex_slot2.SampleLevel(samp_point, suv, 0.0f).r;
+            float diff = depth - sd;
+            if (diff > 0.00025f && diff < 0.015f)
+                occ += 1.0f;
+        }
+        float ao_factor = 1.0f - (occ / 8.0f) * 0.42f;
+        hdr *= ao_factor;
+    }
+
+    // 2. SSR (Screen-Space Reflections)
+    if (u_fx.w != 0u && depth < 0.9999f && gbuf.w > 0.14f)
+    {
+        float3 wp = ReconstructWorldPos(i.ndc, depth);
+        float3 N = normalize(gbuf.xyz * 2.0f - 1.0f);
+        float3 V = normalize(u_cam_pos.xyz - wp);
+        float3 R = reflect(-V, N);
+        float3 refl_col = float3(0.0f, 0.0f, 0.0f);
+        float refl_hit = 0.0f;
+        for (int s = 1; s <= 10; s++)
+        {
+            float3 sp = wp + R * (float(s) * 0.32f);
+            float4 sc = mul(float4(sp, 1.0f), u_view_proj);
+            if (sc.w <= 0.05f) break;
+            float3 sndc = sc.xyz / sc.w;
+            float2 r_uv = float2(sndc.x * 0.5f + 0.5f, -sndc.y * 0.5f + 0.5f) * u_scale_params.xy;
+            if (r_uv.x <= min_uv.x || r_uv.x >= max_uv.x || r_uv.y <= min_uv.y || r_uv.y >= max_uv.y)
+                break;
+            float scene_d = tex_slot2.SampleLevel(samp_point, r_uv, 0.0f).r;
+            if (sndc.z > scene_d && (sndc.z - scene_d) < 0.03f)
+            {
+                refl_col = tex_slot0.SampleLevel(samp_linear, r_uv, 0.0f).rgb;
+                refl_hit = 1.0f;
+                break;
+            }
+        }
+        if (refl_hit > 0.5f)
+            hdr = lerp(hdr, refl_col, saturate(gbuf.w * 0.55f));
+    }
+
+    // 3. Volumetric Light-Shaft Fog
+    if (u_fx2.x != 0u)
+    {
+        float3 wp = (depth < 0.9999f)
+            ? ReconstructWorldPos(i.ndc, depth)
+            : (u_cam_pos.xyz + normalize(
+                u_cam_forward.xyz
+                + i.ndc.x * u_render_params.x * u_render_params.y * u_cam_right.xyz
+                + i.ndc.y * u_render_params.x * u_cam_up.xyz) * 28.0f);
+        float3 ray = wp - u_cam_pos.xyz;
+        float max_d = min(length(ray), 26.0f);
+        float3 rd = ray / max(length(ray), 1e-4f);
+        float cos_theta = dot(rd, normalize(u_sun_dir.xyz));
+        float phase = 0.25f + 0.85f * pow(saturate(cos_theta), 4.0f);
+
+        float shaft = 0.0f;
+        const int STEPS = 14;
+        for (int st = 0; st < STEPS; st++)
+        {
+            float t = ((float(st) + 0.5f) / float(STEPS)) * max_d;
+            float3 p = u_cam_pos.xyz + rd * t;
+            float4 lclip = mul(float4(p, 1.0f), u_light_vp);
+            float3 lndc = lclip.xyz / max(lclip.w, 1e-4f);
+            float2 luv = float2(lndc.x * 0.5f + 0.5f, -lndc.y * 0.5f + 0.5f);
+            float lit = 1.0f;
+            if (luv.x > 0.01f && luv.x < 0.99f && luv.y > 0.01f && luv.y < 0.99f)
+            {
+                float sd = tex_slot3.SampleLevel(samp_point, luv, 0.0f).r;
+                lit = (lndc.z - 0.002f <= sd) ? 1.0f : 0.08f;
+            }
+            shaft += lit;
+        }
+        float fog_amt = saturate((max_d / 26.0f) * 0.22f);
+        hdr += float3(1.0f, 0.80f, 0.52f) * (shaft / float(STEPS)) * phase * fog_amt;
+    }
+
+    return float4(hdr, 1.0f);
+}
+
+// TAA pass: t0=post_hdr, t1=history_rt
+float4 PS_TAA(QuadOut i) : SV_TARGET
+{
+    float2 out_dim = max(u_viewport_params.xy, float2(64.0f, 64.0f));
+    float2 px = 1.0f / out_dim;
+    float2 min_uv = px * 0.5f;
+    float2 max_uv = max(u_scale_params.xy - min_uv, min_uv);
+    float2 uv = clamp(i.uv * u_scale_params.xy, min_uv, max_uv);
+
+    float3 cur = tex_slot0.SampleLevel(samp_linear, uv, 0.0f).rgb;
+    float3 hist = tex_slot1.SampleLevel(samp_linear, uv, 0.0f).rgb;
+    float3 c_min = cur;
+    float3 c_max = cur;
+    [unroll]
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            float2 suv = clamp(uv + float2(dx, dy) * px, min_uv, max_uv);
+            float3 n = tex_slot0.SampleLevel(samp_point, suv, 0.0f).rgb;
+            c_min = min(c_min, n);
+            c_max = max(c_max, n);
+        }
+    }
+    float3 hist_clamped = clamp(hist, c_min, c_max);
+    return float4(lerp(hist_clamped, cur, 0.16f), 1.0f);
+}
+
+// Bloom bright-pass extract
+float4 PS_BloomExtract(QuadOut i) : SV_TARGET
+{
+    float2 out_dim = max(u_viewport_params.xy, float2(64.0f, 64.0f));
+    float2 min_uv = 0.5f / out_dim;
+    float2 max_uv = max(u_scale_params.xy - min_uv, min_uv);
+    float2 uv = clamp(i.uv * u_scale_params.xy, min_uv, max_uv);
+    float3 c = tex_slot0.SampleLevel(samp_linear, uv, 0.0f).rgb;
+    float luma = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+    float contrib = max(luma - 1.45f, 0.0f) / max(luma, 1e-4f);
+    return float4(c * contrib * 0.55f, 1.0f);
+}
+
+// Separable Gaussian bloom blur (u_extra.w == 0 horizontal, 1 vertical)
+float4 PS_BloomBlur(QuadOut i) : SV_TARGET
+{
+    float2 half_dim = max(u_viewport_params.xy * 0.5f, float2(32.0f, 32.0f));
+    float2 px = 1.0f / half_dim;
+    float2 min_uv = px * 0.5f;
+    float2 max_uv = max(u_scale_params.xy - min_uv, min_uv);
+    float2 uv = clamp(i.uv * u_scale_params.xy, min_uv, max_uv);
+    float2 axis = (u_extra.w == 0u) ? float2(px.x, 0.0f) : float2(0.0f, px.y);
+
+    float weights[5] = { 0.227027f, 0.1945946f, 0.1216216f, 0.054054f, 0.016216f };
+    float3 acc = tex_slot0.SampleLevel(samp_linear, uv, 0.0f).rgb * weights[0];
+    [unroll]
+    for (int k = 1; k < 5; k++)
+    {
+        acc += tex_slot0.SampleLevel(samp_linear, clamp(uv + axis * float(k) * 1.4f, min_uv, max_uv), 0.0f).rgb * weights[k];
+        acc += tex_slot0.SampleLevel(samp_linear, clamp(uv - axis * float(k) * 1.4f, min_uv, max_uv), 0.0f).rgb * weights[k];
+    }
+    return float4(acc, 1.0f);
+}
+
+float Luma(float3 c)
+{
+    return dot(c, float3(0.299f, 0.587f, 0.114f));
+}
+
+// Built-in EASU (Edge-Adaptive Spatial Upscaling) + RCAS (Contrast-Adaptive Sharpening) + ACES Tone Map
+float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET
+{
+    float2 out_dim = max(u_viewport_params.xy, float2(64.0f, 64.0f));
+    float2 px = 1.0f / out_dim;
+    float2 min_uv = px * 0.5f;
+    float2 max_uv = max(u_scale_params.xy - min_uv, min_uv);
+    float2 uv = clamp(i.uv * u_scale_params.xy, min_uv, max_uv);
+
+    float3 c_c = tex_slot0.SampleLevel(samp_linear, uv, 0.0f).rgb;
+    float3 hdr = c_c;
+
+    // Edge-Adaptive Spatial Upscaling when internal scale < 100%
+    if (u_scale_params.x < 0.995f)
+    {
+        float3 c_n = tex_slot0.SampleLevel(samp_linear, clamp(uv + float2(0.0f, -px.y), min_uv, max_uv), 0.0f).rgb;
+        float3 c_s = tex_slot0.SampleLevel(samp_linear, clamp(uv + float2(0.0f,  px.y), min_uv, max_uv), 0.0f).rgb;
+        float3 c_w = tex_slot0.SampleLevel(samp_linear, clamp(uv + float2(-px.x, 0.0f), min_uv, max_uv), 0.0f).rgb;
+        float3 c_e = tex_slot0.SampleLevel(samp_linear, clamp(uv + float2( px.x, 0.0f), min_uv, max_uv), 0.0f).rgb;
+        float gx = abs(Luma(c_e) - Luma(c_w));
+        float gy = abs(Luma(c_s) - Luma(c_n));
+        float wx = 1.0f / (1.0f + gx * 8.0f);
+        float wy = 1.0f / (1.0f + gy * 8.0f);
+        hdr = (c_c * 2.0f + (c_w + c_e) * wx + (c_n + c_s) * wy) / (2.0f + 2.0f * (wx + wy));
+    }
+
+    // RCAS Robust Contrast-Adaptive Sharpening
+    float sharp = u_scale_params.z;
+    if (sharp > 0.005f)
+    {
+        float3 n = tex_slot0.SampleLevel(samp_point, clamp(uv + float2(0.0f, -px.y), min_uv, max_uv), 0.0f).rgb;
+        float3 s = tex_slot0.SampleLevel(samp_point, clamp(uv + float2(0.0f,  px.y), min_uv, max_uv), 0.0f).rgb;
+        float3 w = tex_slot0.SampleLevel(samp_point, clamp(uv + float2(-px.x, 0.0f), min_uv, max_uv), 0.0f).rgb;
+        float3 e = tex_slot0.SampleLevel(samp_point, clamp(uv + float2( px.x, 0.0f), min_uv, max_uv), 0.0f).rgb;
+        float3 mn = min(hdr, min(min(n, s), min(w, e)));
+        float3 mx = max(hdr, max(max(n, s), max(w, e)));
+        float3 lobe = saturate((1.0f - (mx - mn)) * 0.25f) * sharp * 0.42f;
+        float3 sharpened = (hdr + (n + s + w + e) * (-lobe)) / max(1.0f - 4.0f * lobe, 0.1f);
+        hdr = clamp(sharpened, mn, mx);
+    }
+
+    if (u_fx2.z != 0u)
+    {
+        float3 bloom = tex_slot1.SampleLevel(samp_linear, uv, 0.0f).rgb;
+        hdr += bloom * 0.28f;
+        float3 mapped = AcesFilmic(hdr * u_render_params.w);
+        return float4(LinearToSrgb(mapped), 1.0f);
+    }
+    return float4(LinearToSrgb(saturate(hdr * u_render_params.w)), 1.0f);
+}
+
+// Alpha-blended HUD overlay composite pass
+float4 PS_HudOverlay(QuadOut i) : SV_TARGET
+{
+    return tex_slot0.SampleLevel(samp_linear, i.uv, 0.0f);
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;

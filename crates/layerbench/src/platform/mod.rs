@@ -1,7 +1,8 @@
 //! Cross-platform backend dispatch (`win64` on Windows, `portable` runners on Unix CI).
 
 use crate::json::JsonValue;
-use std::path::Path;
+use crate::lab::{LabSettings, ResolutionMatrixEntry, ResolutionTarget};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[cfg(not(windows))]
@@ -25,6 +26,9 @@ pub const ALL_SUITE_IDS: [&str; 8] = [
 pub struct RunOptions {
     pub suite_filter: Option<String>,
     pub torture: bool,
+    pub res_target: ResolutionTarget,
+    pub settings: LabSettings,
+    pub capture_hud: Option<PathBuf>,
 }
 
 /// Result of a single granular sub-check inside a conformance suite.
@@ -156,6 +160,8 @@ pub struct HostMetadata {
     pub vram_dedicated_mb: f64,
     pub vram_budget_mb: f64,
     pub vram_usage_mb: f64,
+    pub rt_supported: bool,
+    pub rt_tier: u32,
 }
 
 impl Default for HostMetadata {
@@ -173,6 +179,8 @@ impl Default for HostMetadata {
             vram_dedicated_mb: 0.0,
             vram_budget_mb: 0.0,
             vram_usage_mb: 0.0,
+            rt_supported: false,
+            rt_tier: 0,
         }
     }
 }
@@ -192,6 +200,7 @@ pub struct ScreenshotMeta {
 pub struct GauntletOutput {
     pub host: HostMetadata,
     pub screenshot: ScreenshotMeta,
+    pub matrix: Vec<ResolutionMatrixEntry>,
     pub suites: Vec<SuiteResult>,
 }
 
@@ -212,14 +221,14 @@ pub fn run_all_suites(
 }
 
 /// Launches the interactive real-time 3D window (`--interactive`).
-pub fn run_interactive(pak_path: &Path) -> Result<(), String> {
+pub fn run_interactive(pak_path: &Path, settings: &LabSettings) -> Result<(), String> {
     #[cfg(windows)]
     {
-        win64::run_interactive(pak_path)
+        win64::run_interactive(pak_path, settings)
     }
     #[cfg(not(windows))]
     {
-        let _ = pak_path;
+        let _ = (pak_path, settings);
         Err("Interactive Win32 window mode requires Windows x86_64".to_string())
     }
 }

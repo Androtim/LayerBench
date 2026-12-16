@@ -38,7 +38,7 @@ fn wait_queue_fence(queue: &ComPtr, fence: &ComPtr, event: HANDLE, val: u64) -> 
 pub fn run_suite(host: &mut HostMetadata, torture: bool) -> SuiteResult {
     let clock = QpcClock::new();
     let t0 = clock.now_ticks();
-    let mut rec = CheckRecorder::with_capacity(11);
+    let mut rec = CheckRecorder::with_capacity(12);
 
     let procs = match Dx12Procs::load() {
         Ok(p) => p,
@@ -1168,12 +1168,59 @@ pub fn run_suite(host: &mut HostMetadata, torture: bool) -> SuiteResult {
         },
     );
 
+    // 12. DXR OPTIONS5 & ID3D12Device5 Raytracing Tier capability probe
+    let mut rt_tier_out = 0u32;
+    let mut rt_supported_out = false;
+    rec.record(
+        "dxr_options5_capability_probe",
+        "DXR OPTIONS5 & ID3D12Device5 Raytracing Tier Probe",
+        || {
+            let dev = device_opt
+                .as_ref()
+                .ok_or_else(|| "D3D12Device unavailable".to_string())?;
+            let (rt_ok, tier, rp_tier) = query_dxr_options5(dev);
+            rt_tier_out = tier;
+            rt_supported_out = rt_ok;
+            host.rt_supported = rt_ok;
+            host.rt_tier = tier;
+            if rt_ok {
+                let dev5 = unsafe { dev.query_interface::<std::ffi::c_void>(&IID_ID3D12DEVICE5) }
+                    .map_err(|hr| format!("QueryInterface(ID3D12Device5) failed: 0x{:08X}", hr as u32))?;
+                let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                    Type: 0, // TOP_LEVEL
+                    Flags: 4, // PREFER_FAST_TRACE
+                    NumDescs: 16,
+                    DescsLayout: 0, // ARRAY
+                    InstanceDescsOrPtr: 0x10000,
+                };
+                let pre = device5_get_rt_prebuild_info(&dev5, &inputs);
+                if pre.ResultDataMaxSizeInBytes == 0 {
+                    return Err("ID3D12Device5 TLAS prebuild returned 0 bytes".to_string());
+                }
+                Ok(format!(
+                    "DXR Tier {}.{} (RenderPass={}, TLAS result={} B, scratch={} B)",
+                    tier / 10,
+                    tier % 10,
+                    rp_tier,
+                    pre.ResultDataMaxSizeInBytes,
+                    pre.ScratchDataSizeInBytes
+                ))
+            } else {
+                Ok(format!(
+                    "DXR Unavailable on adapter (RaytracingTier={tier}, RenderPass={rp_tier}; clean fallback)"
+                ))
+            }
+        },
+    );
+
     let elapsed_ms = clock.elapsed_ms(t0, clock.now_ticks());
     let passed = rec.all_passed();
 
     let mut details = JsonValue::object();
     details.push_field("adapter_name", JsonValue::from(adapter_name.clone()));
     details.push_field("is_warp", JsonValue::from(is_warp));
+    details.push_field("rt_supported", JsonValue::from(rt_supported_out));
+    details.push_field("rt_tier", JsonValue::from(rt_tier_out));
     details.push_field(
         "vendor_id_hex",
         JsonValue::from(format!("0x{vendor_id:04x}")),
