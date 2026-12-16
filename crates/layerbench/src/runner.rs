@@ -2,8 +2,8 @@
 
 use crate::json::JsonValue;
 use crate::lab::{
-    ComplexityLevel, FpsCapMode, LabSettings, ResolutionPreset, ResolutionTarget, RtMode,
-    SoftShadowMode, UpscalerMode,
+    AdaptiveVramTarget, ComplexityLevel, FpsCapMode, LabSettings, ResolutionPreset,
+    ResolutionTarget, RtMode, SoftShadowMode, UpscalerMode, WorkloadPreset,
 };
 use crate::pak::write_deterministic_pak;
 use crate::platform::{self, GauntletOutput, RunOptions, validate_suite_filter};
@@ -72,6 +72,7 @@ where
     }
 
     let mut want_auto = false;
+    let mut implied_auto = false;
     let mut want_interactive = false;
     let mut want_gen_pak = false;
     let mut torture = false;
@@ -82,7 +83,11 @@ where
     let mut pak_path = None;
     let mut res_target = ResolutionTarget::default();
     let mut settings = LabSettings::default();
-    let mut explicit_lights = false;
+    let mut explicit_preset: Option<WorkloadPreset> = None;
+    let mut explicit_vram_target: Option<AdaptiveVramTarget> = None;
+    let mut explicit_rt: Option<RtMode> = None;
+    let mut explicit_threads: Option<u32> = None;
+    let mut explicit_lights: Option<u32> = None;
     let mut explicit_sharpness = false;
 
     let mut i = 1usize;
@@ -174,8 +179,10 @@ where
                 let v = raw
                     .get(i)
                     .ok_or_else(|| "--rt requires off|shadows|full".to_string())?;
-                settings.rt_mode = RtMode::from_str_cli(v)?;
-                settings.rt_supported = settings.rt_mode != RtMode::Off;
+                let mode = RtMode::from_str_cli(v)?;
+                settings.rt_mode = mode;
+                settings.rt_supported = mode != RtMode::Off;
+                explicit_rt = Some(mode);
             }
             "--shadows" => {
                 i += 1;
@@ -238,7 +245,7 @@ where
                     return Err(format!("--lights {n} out of range 0..64"));
                 }
                 settings.point_lights = n;
-                explicit_lights = true;
+                explicit_lights = Some(n);
             }
             "--vram-mb" => {
                 i += 1;
@@ -263,6 +270,28 @@ where
                     return Err(format!("--threads {n} out of range 1..256"));
                 }
                 settings.cpu_workers = n;
+                explicit_threads = Some(n);
+            }
+            "--preset" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--preset requires standard|heavy|extreme".to_string())?;
+                explicit_preset = Some(WorkloadPreset::from_str_cli(v)?);
+                implied_auto = true;
+            }
+            "--heavy" => {
+                explicit_preset = Some(WorkloadPreset::Heavy);
+                implied_auto = true;
+            }
+            "--vram-target" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--vram-target requires off|50%|75%|80%|85%|92%".to_string())?;
+                let target = AdaptiveVramTarget::from_str_cli(v)?;
+                settings.vram_target = target;
+                explicit_vram_target = Some(target);
             }
             "--audio-voices" => {
                 i += 1;
@@ -291,6 +320,32 @@ where
         i += 1;
     }
 
+    if !want_interactive && !want_gen_pak && implied_auto {
+        want_auto = true;
+    }
+
+    if let Some(preset) = explicit_preset {
+        if preset != WorkloadPreset::Standard {
+            // Enable RT optimistically for Heavy/Extreme; GPU init clears rt_mode if hardware lacks DXR.
+            settings.rt_supported = true;
+        }
+        settings.apply_workload_preset(preset);
+        if let Some(vt) = explicit_vram_target {
+            settings.vram_target = vt;
+        }
+        if let Some(rt) = explicit_rt {
+            settings.rt_supported = rt != RtMode::Off;
+            settings.rt_mode = rt;
+        }
+        if let Some(threads) = explicit_threads {
+            settings.cpu_workers = threads;
+        }
+        if let Some(lights) = explicit_lights {
+            settings.point_lights = lights;
+        }
+        settings.sanitize();
+    }
+
     let resolved_pak = pak_path.unwrap_or_else(default_pak_path);
     let selected = u8::from(want_auto) + u8::from(want_interactive) + u8::from(want_gen_pak);
     if selected > 1 {
@@ -309,8 +364,8 @@ where
             pak_path: resolved_pak,
         })
     } else if want_auto {
-        // In `--auto` matrix/baseline mode without explicit lights/sharpness, default to reference-exact clean scene
-        if !explicit_lights {
+        // In `--auto` standard matrix/baseline mode without explicit lights/sharpness, default to reference-exact clean scene
+        if explicit_lights.is_none() && settings.workload_preset == WorkloadPreset::Standard {
             settings.point_lights = 0;
         }
         if !explicit_sharpness {
@@ -335,21 +390,32 @@ where
 
 pub fn print_help() {
     println!(
-        "LayerBench v{LAYERBENCH_VERSION} - Standalone 64-bit 3D Conformance, Multi-Res Matrix & Live Stress Lab"
+        "LayerBench v{LAYERBENCH_VERSION} - Dynamic Hardware-Adaptive 3D Conformance, Multi-Res Matrix & Heavyweight Stress Lab"
     );
     println!();
     println!("USAGE:");
     println!(
-        "  LayerBench.exe --auto [--res 720p|1080p|1440p|4k|matrix] [--suite <filter>] [--torture]"
+        "  LayerBench.exe --auto [--preset standard|heavy|extreme] [--heavy] [--vram-target off|50%|75%|85%|92%]"
+    );
+    println!(
+        "                        [--res 720p|1080p|1440p|4k|matrix] [--suite <filter>] [--torture]"
     );
     println!(
         "                        [--out <report.json>] [--screenshot <frame.png>] [--capture-hud <hud.png>]"
     );
-    println!("  LayerBench.exe --interactive [--res 720p|1080p|1440p|4k] [stress flags...]");
+    println!(
+        "  LayerBench.exe --interactive [--preset standard|heavy|extreme] [--res 720p|1080p|1440p|4k] [stress flags...]"
+    );
     println!("  LayerBench.exe --generate-pak [--pak <scene.pak>]");
     println!("  LayerBench.exe --help | --version");
     println!();
     println!("STRESS & RENDER FLAGS (for both --auto and --interactive):");
+    println!(
+        "  --preset <standard|heavy|extreme>       Workload preset (alias: --heavy for heavy @ 80% VRAM)"
+    );
+    println!(
+        "  --vram-target <off|50%|75%|80%|85%|92%> Closed-loop adaptive VRAM streaming target (% of live budget)"
+    );
     println!("  --res <720p|1080p|1440p|4k|matrix>      Output resolution or full matrix");
     println!(
         "  --upscaler <native|quality|balanced|performance> [--auto-drs] [--sharpness 0..100]"
@@ -360,7 +426,7 @@ pub fn print_help() {
     );
     println!("  --complexity <1|4|16|64>                Orbiting cluster multiplier");
     println!("  --lights <0..64>                        Dynamic point lights");
-    println!("  --vram-mb <0..4096>                     VRAM pressure injector (MiB)");
+    println!("  --vram-mb <0..4096>                     Fixed VRAM pressure injector (MiB)");
     println!("  --threads <N> --audio-voices <0..32> --fps-cap <0|30|60|120>");
     println!();
     println!("SUITES (--suite filter matches ID substring or comma-separated list):");
@@ -471,11 +537,13 @@ fn print_console_summary(
     opts: &RunOptions,
 ) {
     let mode_tag = if opts.torture {
-        "TORTURE"
+        "TORTURE".to_string()
+    } else if opts.settings.workload_preset != WorkloadPreset::Standard {
+        format!("AUTO+{}", opts.settings.workload_preset.label())
     } else if opts.res_target == ResolutionTarget::Matrix {
-        "AUTO+MATRIX"
+        "AUTO+MATRIX".to_string()
     } else {
-        "AUTO"
+        "AUTO".to_string()
     };
     println!(
         "===================================================================================================="
@@ -515,7 +583,7 @@ fn print_console_summary(
     if !out.matrix.is_empty() {
         println!(" [Resolution Matrix]");
         println!(
-            "   {:<6} | {:<10} | {:<5} | {:>8} | {:>7} | {:>7} | {:>7} | {:>13} | {:>6}",
+            "   {:<6} | {:<10} | {:<5} | {:>8} | {:>7} | {:>7} | {:>7} | {:>7} | {:>5} | {:>13} | {:>6}",
             "Preset",
             "Resolution",
             "RT",
@@ -523,12 +591,15 @@ fn print_console_summary(
             "1% Low",
             "0.1%Low",
             "GPU ms",
+            "Tris",
+            "Indir",
             "VRAM (MiB)",
             "SSIM"
         );
         for m in &out.matrix {
+            let tris_m = m.triangles_per_frame as f64 / 1_000_000.0;
             println!(
-                "   {:<6} | {:<10} | {:<5} | {:>8.1} | {:>7.1} | {:>7.1} | {:>7.2} | {:>5.0}/{:<7.0} | {:>6.4}",
+                "   {:<6} | {:<10} | {:<5} | {:>8.1} | {:>7.1} | {:>7.1} | {:>7.2} | {:>6.2}M | {:>5} | {:>5.0}/{:<7.0} | {:>6.4}",
                 m.preset,
                 m.resolution,
                 m.rt_mode,
@@ -536,6 +607,8 @@ fn print_console_summary(
                 m.one_percent_low_fps,
                 m.point_one_percent_low_fps,
                 m.gpu_ms,
+                tris_m,
+                m.indirect_batches,
                 m.vram_used_mb,
                 m.vram_budget_mb,
                 m.ssim
@@ -595,7 +668,7 @@ fn build_report_json(
     opts: &RunOptions,
 ) -> JsonValue {
     let mut root = JsonValue::object();
-    root.push_field("schema_version", JsonValue::from(3u32));
+    root.push_field("schema_version", JsonValue::from(4u32));
     root.push_field("layerbench_version", JsonValue::from(LAYERBENCH_VERSION));
     root.push_field("timestamp_utc", JsonValue::from(utc_timestamp_now()));
     root.push_field("torture_mode", JsonValue::from(opts.torture));
@@ -615,6 +688,14 @@ fn build_report_json(
     root.push_field("total_duration_ms", JsonValue::from(total_ms));
 
     let mut cfg = JsonValue::object();
+    cfg.push_field(
+        "workload_preset",
+        JsonValue::from(opts.settings.workload_preset.cli_name()),
+    );
+    cfg.push_field(
+        "vram_target",
+        JsonValue::from(opts.settings.vram_target.cli_name()),
+    );
     cfg.push_field(
         "resolution",
         JsonValue::from(opts.settings.resolution.cli_name()),
@@ -705,6 +786,11 @@ fn build_report_json(
         mo.push_field("gpu_ms", JsonValue::from(m.gpu_ms));
         mo.push_field("vram_used_mb", JsonValue::from(m.vram_used_mb));
         mo.push_field("vram_budget_mb", JsonValue::from(m.vram_budget_mb));
+        mo.push_field(
+            "triangles_per_frame",
+            JsonValue::from(m.triangles_per_frame),
+        );
+        mo.push_field("indirect_batches", JsonValue::from(m.indirect_batches));
         mo.push_field("ssim", JsonValue::from(m.ssim));
         mat_arr.push(mo);
     }
@@ -885,6 +971,57 @@ mod tests {
                 assert_eq!(opts.capture_hud, Some(PathBuf::from("reports/hud.png")));
             }
             _ => panic!("Expected Auto mode"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_v040_heavy_extreme_and_vram_target_flags() {
+        let m_heavy = parse_args(["LayerBench.exe", "--heavy", "--res", "1080p"]).unwrap();
+        match m_heavy {
+            CliMode::Auto { opts, .. } => {
+                assert_eq!(opts.settings.workload_preset, WorkloadPreset::Heavy);
+                assert_eq!(opts.settings.vram_target, AdaptiveVramTarget::Pct(80));
+                assert_eq!(opts.settings.resolution, ResolutionPreset::Res1080p);
+                assert_eq!(opts.settings.point_lights, 32);
+                assert!(opts.settings.ssao && opts.settings.ssr && opts.settings.volumetric_fog);
+            }
+            _ => panic!("Expected Auto mode"),
+        }
+
+        let m_extreme = parse_args([
+            "LayerBench.exe",
+            "--vram-target",
+            "92%",
+            "--preset",
+            "extreme",
+            "--res",
+            "4k",
+        ])
+        .unwrap();
+        match m_extreme {
+            CliMode::Auto { opts, .. } => {
+                assert_eq!(opts.settings.workload_preset, WorkloadPreset::Extreme);
+                assert_eq!(opts.settings.vram_target, AdaptiveVramTarget::Pct(92));
+                assert_eq!(opts.settings.resolution, ResolutionPreset::Res4k);
+                assert_eq!(opts.settings.point_lights, 64);
+            }
+            _ => panic!("Expected Auto mode"),
+        }
+
+        let m_interactive_heavy = parse_args([
+            "LayerBench.exe",
+            "--interactive",
+            "--heavy",
+            "--vram-target",
+            "off",
+        ])
+        .unwrap();
+        match m_interactive_heavy {
+            CliMode::Interactive { settings, .. } => {
+                assert_eq!(settings.workload_preset, WorkloadPreset::Heavy);
+                assert_eq!(settings.vram_target, AdaptiveVramTarget::Off);
+            }
+            _ => panic!("Expected Interactive mode"),
         }
     }
 

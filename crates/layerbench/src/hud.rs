@@ -294,10 +294,10 @@ pub fn compute_hud_layout(width: u32, height: u32) -> HudLayout {
 
     let compact = h < 900 && scale == 1;
     let margin = 16 * scale;
-    let header_h = if compact { 44 } else { 52 * scale };
-    let footer_h = if compact { 32 } else { 40 * scale };
-    let row_h = if compact { 26 } else { 36 * scale };
-    let panel_pad = if compact { 10 } else { 14 * scale };
+    let header_h = if compact { 40 } else { 48 * scale };
+    let footer_h = if compact { 28 } else { 36 * scale };
+    let row_h = if compact { 24 } else { 34 * scale };
+    let panel_pad = if compact { 8 } else { 12 * scale };
     let panel_w = if compact {
         650
     } else if scale == 1 {
@@ -325,8 +325,8 @@ pub fn compute_hud_layout(width: u32, height: u32) -> HudLayout {
         h: hide_h,
     };
 
-    let tele_w = if compact { 390 } else { 456 * scale }.min(w - margin * 2);
-    let tele_h = if compact { 306 } else { 356 * scale };
+    let tele_w = if compact { 442 } else { 498 * scale }.min(w - margin * 2);
+    let tele_h = if compact { 310 } else { 348 * scale };
     let telemetry_rect = HudRect {
         x: (w - tele_w - margin).max(panel_rect.x + panel_rect.w + margin),
         y: margin,
@@ -344,7 +344,7 @@ pub fn compute_hud_layout(width: u32, height: u32) -> HudLayout {
     let mut rows = Vec::with_capacity(HudItem::COUNT);
     let mut ry = panel_rect.y + header_h + panel_pad / 2;
     let btn_w = 28 * scale;
-    let btn_h = (row_h - 6 * scale).max(18);
+    let btn_h = (row_h - 4 * scale).max(16);
     let right_pad = 12 * scale;
     let inc_x = panel_rect.x + panel_rect.w - right_pad - btn_w;
     let val_w = if compact { 236 } else { 270 * scale };
@@ -600,7 +600,7 @@ fn paint_hud_into_rgba(
     ctx.fill_rect(pr, COL_CARD_BG);
     ctx.stroke_rect(pr, (2 * sc).max(1), COL_BORDER);
 
-    let header_h = if h < 900 && sc == 1 { 44 } else { 52 * sc };
+    let header_h = if h < 900 && sc == 1 { 40 } else { 48 * sc };
     let header_rect = HudRect {
         x: pr.x,
         y: pr.y,
@@ -623,7 +623,7 @@ fn paint_hud_into_rgba(
         pr.x + 14 * sc,
         title_y,
         sc,
-        "LAYERBENCH v0.3.0  |  LIVE STRESS LAB",
+        "LAYERBENCH v0.4.0 | ADAPTIVE STRESS LAB",
         COL_WHITE,
     );
 
@@ -760,9 +760,13 @@ fn paint_hud_into_rgba(
             } else if val_str.starts_with("ON")
                 || val_str.starts_with("RT ")
                 || val_str.contains("4K")
+                || val_str.contains("Budget")
             {
                 COL_PASS
-            } else if val_str.starts_with('+') && val_str != "+0 MiB" {
+            } else if (val_str.starts_with('+') && val_str != "+0 MiB")
+                || val_str.starts_with("Heavy")
+                || val_str.starts_with("Extreme")
+            {
                 COL_WARN
             } else {
                 COL_INK
@@ -773,7 +777,7 @@ fn paint_hud_into_rgba(
     }
 
     // Footer controls legend
-    let foot_h = if h < 900 && sc == 1 { 32 } else { 40 * sc };
+    let foot_h = if h < 900 && sc == 1 { 28 } else { 36 * sc };
     let foot_rect = HudRect {
         x: pr.x + 2 * sc,
         y: pr.y + pr.h - foot_h - 2 * sc,
@@ -947,9 +951,15 @@ fn paint_telemetry_widget(
     } else {
         0.0
     };
+    let vram_pct = vram_frac * 100.0;
+    let tgt_tag = match settings.vram_target.target_pct() {
+        Some(p) => format!(" [Tgt:{p}%]"),
+        None if settings.vram_pressure_mb > 0 => format!(" [+{}M]", settings.vram_pressure_mb),
+        None => String::new(),
+    };
     let vram_txt = format!(
-        "VRAM: {:.0} / {:.0} MiB (+{} MiB stress)",
-        tele.vram_used_mb, tele.vram_budget_mb, settings.vram_pressure_mb
+        "VRAM: {:.0}/{:.0} MiB ({:.1}%){}",
+        tele.vram_used_mb, tele.vram_budget_mb, vram_pct, tgt_tag
     );
     ctx.draw_text(tr.x + pad, y, sc, &vram_txt, COL_INK);
     y += 18 * sc;
@@ -958,7 +968,7 @@ fn paint_telemetry_widget(
         x: tr.x + pad,
         y,
         w: tr.w - pad * 2,
-        h: 16 * sc,
+        h: 15 * sc,
     };
     ctx.fill_rect(vbar_rect, COL_GRAPH_BG);
     ctx.stroke_rect(vbar_rect, sc, COL_BTN_BORDER);
@@ -981,31 +991,59 @@ fn paint_telemetry_widget(
             bar_col,
         );
     }
-    y += vbar_rect.h + 10 * sc;
+    y += vbar_rect.h + 8 * sc;
 
-    // Active mode summary lines
+    // Streamed Chunks Resident / Evicted + Triangle Count / Indirect Batches
+    let stream_line = format!(
+        "Stream: {} Res / {} Evict ({:.0} MiB)",
+        tele.streamed_chunks_resident, tele.streamed_chunks_evicted, tele.streamed_vram_mb
+    );
+    ctx.draw_text(tr.x + pad, y, sc, &stream_line, COL_INK);
+    y += 18 * sc;
+
+    let tris_str = if tele.triangles_per_frame >= 1_000_000 {
+        format!("{:.2}M", tele.triangles_per_frame as f64 / 1_000_000.0)
+    } else if tele.triangles_per_frame >= 1_000 {
+        format!("{:.1}K", tele.triangles_per_frame as f64 / 1_000.0)
+    } else {
+        format!("{}", tele.triangles_per_frame)
+    };
+    let geom_line = format!(
+        "Tris: {}/frm | Draws:{} ({} Indir)",
+        tris_str, tele.draw_calls, tele.indirect_batches
+    );
+    ctx.draw_text(tr.x + pad, y, sc, &geom_line, COL_INK);
+    y += 18 * sc;
+
+    // Active CPU Workers / Total Cores + Audio / IOCP
+    let sys_line = if tele.iocp_mb_per_sec > 0.1 {
+        format!(
+            "CPU: {}/{} Cores | IOCP: {:.1} MB/s",
+            tele.cpu_active_workers, tele.cpu_total_cores, tele.iocp_mb_per_sec
+        )
+    } else {
+        format!(
+            "CPU: {}/{} Cores | Audio: {}v 48kHz",
+            tele.cpu_active_workers, tele.cpu_total_cores, settings.audio_voices
+        )
+    };
+    ctx.draw_text(tr.x + pad, y, sc, &sys_line, COL_INK_MUTED);
+    y += 18 * sc;
+
+    // Active mode summary line
     let rt_lbl = if settings.rt_supported {
         settings.rt_mode.label()
     } else {
         "N/A"
     };
     let mode_line = format!(
-        "{} | {}% {} | RT:{}",
+        "{} | {} {}% | RT:{}",
+        settings.workload_preset.cli_name().to_ascii_uppercase(),
         settings.resolution.short_label(),
         settings.effective_scale_pct(),
-        settings.upscaler.cli_name(),
         rt_lbl
     );
     ctx.draw_text(tr.x + pad, y, sc, &mode_line, COL_INK);
-    y += 20 * sc;
-
-    let sys_line = format!(
-        "CPU: {} Workers | Audio: {}v 48kHz | {}x",
-        settings.cpu_workers,
-        settings.audio_voices,
-        settings.complexity.multiplier()
-    );
-    ctx.draw_text(tr.x + pad, y, sc, &sys_line, COL_INK_MUTED);
 }
 
 struct DrawCtx<'a> {

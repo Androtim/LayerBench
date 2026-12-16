@@ -27,6 +27,7 @@ use super::ffi::{
     getsockname, ioctlsocket, listen, load_xinput_get_state, load_xinput_set_state, recv, recvfrom,
     select, send, sendto, socket, to_wide,
 };
+use super::vfs::LiveIocpStreamWorker;
 use super::{veh, vfs};
 use crate::audio::LiveSpatialAudioHandle;
 use crate::hud::{
@@ -36,7 +37,7 @@ use crate::hud::{
 use crate::json::JsonValue;
 use crate::lab::{
     BurstStatusSnapshot, HudAction, HudItem, LabSettings, LiveCpuWorkerPool, ResolutionPreset,
-    TelemetrySnapshot, compute_fps_percentiles,
+    TelemetrySnapshot, WorkloadPreset, compute_fps_percentiles,
 };
 use crate::math::Mat4;
 use crate::pak::{decode_mesh_bundle, decode_texture, ensure_and_verify_pak};
@@ -1061,7 +1062,7 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
 
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
     let class_name = to_wide("LayerBenchInteractiveWndClass");
-    let init_title = to_wide("LayerBench v0.3.0 Stress Lab | Initializing...");
+    let init_title = to_wide("LayerBench v0.4.0 | Adaptive Stress Lab | Initializing...");
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: super::ffi::CS_OWNDC,
@@ -1127,6 +1128,13 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
     };
 
     let mut worker_pool = LiveCpuWorkerPool::new(settings.cpu_workers as usize);
+    worker_pool.set_heavy_stress(settings.workload_preset == WorkloadPreset::Extreme);
+    let mut iocp_worker: Option<LiveIocpStreamWorker> =
+        if settings.workload_preset == WorkloadPreset::Extreme {
+            LiveIocpStreamWorker::start(pak_path).ok()
+        } else {
+            None
+        };
     let audio_handle = LiveSpatialAudioHandle::start(&pak, settings.audio_voices).ok();
 
     let xinput = load_xinput_get_state();
@@ -1176,8 +1184,9 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
     let mut applied_vram = settings.vram_pressure_mb;
     let mut applied_workers = settings.cpu_workers;
     let mut applied_voices = settings.audio_voices;
+    let mut applied_preset = settings.workload_preset;
 
-    println!("LayerBench v0.3.0 Interactive Stress Lab active.");
+    println!("LayerBench v0.4.0 | Adaptive Stress Lab active.");
     println!(
         "Controls: Tab/F1 = toggle HUD | Mouse / Up,Down,Left,Right,Enter = live edit | 1..4 = 720p/1080p/1440p/4K | WASD/QE/RMB = camera | Space = pause | R = burst | Esc = quit"
     );
@@ -1388,6 +1397,19 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
             }
         }
 
+        if settings.workload_preset != applied_preset {
+            let is_extreme = settings.workload_preset == WorkloadPreset::Extreme;
+            worker_pool.set_heavy_stress(is_extreme);
+            if is_extreme {
+                if iocp_worker.is_none() {
+                    iocp_worker = LiveIocpStreamWorker::start(pak_path).ok();
+                }
+            } else {
+                iocp_worker = None;
+            }
+            applied_preset = settings.workload_preset;
+            hud.dirty = true;
+        }
         if settings.vram_pressure_mb != applied_vram {
             if let Some(ref mut r) = d3d_renderer {
                 settings.vram_pressure_mb = r.set_vram_pressure_mb(settings.vram_pressure_mb);
@@ -1406,6 +1428,9 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
             }
             applied_voices = settings.audio_voices;
             hud.dirty = true;
+        }
+        if let Some(ref mut r) = d3d_renderer {
+            let _ = r.tick_adaptive_vram(settings.vram_target, false);
         }
 
         // Dispatch live edge-case bursts (`R` key or HUD burst buttons)
@@ -1499,7 +1524,17 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
                 let (vu, vb) = r.query_vram_mb();
                 telemetry.vram_used_mb = vu;
                 telemetry.vram_budget_mb = vb;
+                telemetry.triangles_per_frame = r.last_triangles_per_frame();
+                telemetry.draw_calls = r.last_draw_calls();
+                telemetry.indirect_batches = r.last_indirect_batches();
+                let vstats = r.adaptive_vram_stats(settings.vram_target);
+                telemetry.streamed_chunks_resident = vstats.resident_chunks;
+                telemetry.streamed_chunks_evicted = vstats.evicted_chunks;
+                telemetry.streamed_vram_mb = vstats.streamed_mb;
             }
+            telemetry.cpu_active_workers = worker_pool.active_count() as u32;
+            telemetry.cpu_total_cores = settings.host_logical_cores.max(1);
+            telemetry.iocp_mb_per_sec = iocp_worker.as_ref().map_or(0.0, |w| w.mb_per_sec());
             let (hud_w, hud_h) = settings.resolution.dimensions();
             let (bytes, layout) =
                 render_hud_overlay_rgba(hud_w, hud_h, &hud, &settings, &telemetry);
@@ -1574,12 +1609,14 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
         if title_timer_ms >= 250.0 {
             let (rw, rh) = settings.resolution.dimensions();
             let title_text = format!(
-                "LayerBench v0.3.0 [{}] | {:.1} FPS | {}x{} ({}%) | RT: {} | VRAM: {:.0}/{:.0} MiB | Tab/F1:HUD | 1-4:Res | Esc:Quit",
+                "LayerBench v0.4.0 [{} | {}] | {:.1} FPS | {}x{} ({}%) | Tris: {:.2}M | RT: {} | VRAM: {:.0}/{:.0} MiB | Tab/F1:HUD | 1-4:Res | Esc:Quit",
                 telemetry.backend_tag,
+                settings.workload_preset.label(),
                 telemetry.fps,
                 rw,
                 rh,
                 settings.effective_scale_pct(),
+                telemetry.triangles_per_frame as f64 / 1_000_000.0,
                 if settings.rt_supported {
                     settings.rt_mode.label()
                 } else {
@@ -1599,6 +1636,7 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
     if !pacer_timer.is_null() {
         unsafe { CloseHandle(pacer_timer) };
     }
+    drop(iocp_worker);
     drop(audio_handle);
     drop(worker_pool);
     drop(d3d_renderer);

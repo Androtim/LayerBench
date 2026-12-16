@@ -1,18 +1,25 @@
 # LayerBench
 
-**LayerBench** is a standalone, 64-bit interactive 3D conformance, multi-resolution matrix, and edge-case torture workload written in pure Rust (`std` + direct Win64 APIs, **zero external crate dependencies**).
+**LayerBench** (v0.4.0) is a standalone, 64-bit dynamic hardware-adaptive 3D conformance, multi-resolution matrix, and heavyweight GPU/CPU/VRAM/I/O stress lab written in pure Rust (`std` + direct Win64/Linux APIs, **zero external crate dependencies**).
 
-It runs both **natively on Windows** and **inside 64-bit Windows compatibility layers** (such as `AnotherLayer`, Wine, or Proton) to verify loader & API-Set behavior, thread synchronization & oversubscription, vectored exception chains, 64-way IOCP overlapped file I/O, Direct3D 12 / DXGI COM multi-queue & placed-heap execution, `720p / 1080p / 1440p / 4K` PBR + ray-traced rendering, built-in `EASU + RCAS` upscaling + Auto-DRS, 48 kHz spatial & 32-voice saturation audio, input/networking, and 60 FPS frame pacing.
+It runs both **natively on Windows/Linux** and **inside 64-bit Windows compatibility layers** (such as `AnotherLayer`, Wine, or Proton) to verify loader & API-Set behavior, thread synchronization & all-core scaling, vectored exception chains, 64-way IOCP overlapped file I/O, Direct3D 12 / DXGI COM multi-queue, `ExecuteIndirect` multi-batch geometry, placed-heap & closed-loop signal-driven adaptive VRAM streaming, `720p / 1080p / 1440p / 4K` PBR + ray-traced rendering, built-in `EASU + RCAS` upscaling + Auto-DRS, 48 kHz spatial & 32-voice saturation audio, input/networking, and 60 FPS frame pacing.
 
 ## Quick Start
 
-### 1. Autonomous 8-Suite / 86-Check Gauntlet & Resolution Matrix (`--auto`)
+### 1. Autonomous 9-Suite / 102-Check Conformance & Heavyweight Stress (`--auto` / `--heavy`)
 
-Runs all 8 test suites (**86 granular named edge-case sub-checks** on Win64), writes a structured JSON report (`schema_version: 3`) with per-sub-check timings and resolution-matrix metrics, renders `720p`, `1080p`, `1440p`, and `4K (3840×2160)` (plus `RT OFF` & `RT ON` when hardware supports DXR), verifies deterministic CPU reference parity (`SSIM >= 0.995` at 720p), and optionally exports a `1920×1080` live HUD screenshot:
+Runs all 9 test suites (**102 granular named edge-case sub-checks** on Win64), writes a structured JSON report (`schema_version: 4`) with per-sub-check timings and resolution-matrix metrics, renders `720p`, `1080p`, `1440p`, and `4K (3840×2160)` (plus `RT OFF` & `RT ON` when hardware supports DXR), verifies deterministic CPU reference parity (`SSIM >= 0.995` at 720p), and optionally exports a `1920×1080` live HUD screenshot:
 
 ```powershell
-# Default 1280x720 conformance gauntlet (8 suites / 86 checks)
+# Default 1280x720 conformance gauntlet (9 suites / 102 checks)
 .\LayerBench.exe --auto --out reports\layerbench-report.json --screenshot reports\layerbench_frame.png
+
+# Heavy Adaptive Stress Preset (multi-million-triangle citadel via ExecuteIndirect + 80% live VRAM fill + full post-FX + RT)
+.\LayerBench.exe --heavy --res 1080p --screenshot reports\layerbench_heavy_1080p.png --capture-hud reports\layerbench_hud_1080p.png
+.\LayerBench.exe --heavy --res 4k    --screenshot reports\layerbench_heavy_4k.png
+
+# Extreme Stress Preset (double geometry/lights/rays + 85% adaptive VRAM + all-core CPU stress + 64-op IOCP streaming)
+.\LayerBench.exe --preset extreme --res 4k --out reports\layerbench-extreme.json
 
 # Full 720p / 1080p / 1440p / 4K (+ RT OFF/ON) matrix with 4K frame & 1080p live HUD capture
 .\LayerBench.exe --auto --res matrix --out reports\layerbench-report.json --screenshot reports\layerbench_4k.png --capture-hud reports\layerbench_hud_1080p.png
@@ -26,10 +33,10 @@ Runs all 8 test suites (**86 granular named edge-case sub-checks** on Win64), wr
 Target specific suites or run extended stress torture (`--torture`):
 
 ```powershell
-# Run only Suite 01 and Suite 06
-.\LayerBench.exe --auto --suite "01,06"
+# Run only Suite 01 and Suite 09
+.\LayerBench.exe --auto --suite "01,09"
 
-# Run full extended torture stress across all 8 suites / 86 sub-checks
+# Run full extended torture stress across all 9 suites / 102 sub-checks
 .\LayerBench.exe --auto --torture --out reports\layerbench-report.json --screenshot reports\layerbench_frame.png
 ```
 
@@ -41,6 +48,9 @@ Opens a resizable Win32 + Direct3D 12 window with the real-time **Stress-Lab Con
 
 ```powershell
 .\LayerBench.exe --interactive
+
+# Launch pre-configured in Heavy Stress mode at 1080p
+.\LayerBench.exe --interactive --heavy --res 1080p
 
 # Launch pre-configured for 4K with Quality EASU+RCAS upscaling, RT, and 16 point lights
 .\LayerBench.exe --interactive --res 4k --upscaler quality --sharpness 70 --rt full --lights 16
@@ -79,8 +89,12 @@ Every Stress-Lab setting can be edited live on screen AND passed directly on the
 | VRAM Pressure Injector | `+0` / `+512` / `+1024` / `+2048` / `+4096 MiB` live GPU allocs | `--vram-mb 0..4096` |
 | CPU Stress Workers | `1` / `4` / `6` / `8` / `16` / `2x Host Cores` | `--threads N` |
 | 48 kHz Spatial Audio Voices | `0 (Muted)` / `4` / `16` / `32` | `--audio-voices 0..32` |
+| **Workload Preset (#18)** | `Standard` / `Heavy (Dense+RT+80% VRAM)` / `Extreme (All-Core+IOCP+85%)` | `--preset standard\|heavy\|extreme`, `--heavy` |
+| **Adaptive VRAM (#19)** | `OFF` / `50%` / `75%` / `80%` / `85%` / `92%` (closed-loop DXGI/Vulkan budget fill & eviction) | `--vram-target off\|50%\|75%\|80%\|85%\|92%` |
 | Live Burst Actions | `[VEH/PAGE_GUARD]`, `[64-Op IOCP VFS]`, `[0x0 Resize Recovery]` | *(Interactive / `R` key)* |
 | Optional Vendor Plugins | `DLSS / FSR 3 / XeSS / Frame Gen: Coming Soon (Optional Vendor Plugin)` | *(Greyed out — never faked)* |
+
+Live Telemetry Corner (`LAYERBENCH v0.4.0 | ADAPTIVE STRESS LAB`) reports live `FPS` / `1% Low` / `0.1% Low`, `GPU ms`, `VRAM Used / Budget (MiB & %)`, `Streamed Chunks Resident / Evicted`, `Triangles/frame` & `Draws / Indirect Batches`, and `Active CPU Workers (N / Total Cores)` + live IOCP MB/s.
 
 ## Sample `LayerBench.exe --auto --res matrix` Output
 
@@ -116,7 +130,7 @@ al-run LayerBench.exe --auto --res matrix --out reports/layerbench-report.json -
 
 Compare `reports/layerbench-report.json` (which records every single sub-check's `id`, `name`, `passed`, `duration_ms`, `metric`, and `resolution_matrix` entry) and rendered PNGs against native Windows to pinpoint exact edge-case divergences.
 
-## Complete 86 Edge-Case Sub-Check Matrix
+## Complete 102 Edge-Case Sub-Check Matrix
 
 | Suite ID | Checks | Granular Edge Cases Verified |
 | :--- | :---: | :--- |
@@ -128,6 +142,7 @@ Compare `reports/layerbench-report.json` (which records every single sub-check's
 | `06_3d_scene_rendering_shaders` | **15** | `1280x720` procedural PBR D3D12 render + readback (`SSIM >= 0.995`, saves `layerbench_frame.png`); 5-angle dynamic camera flythrough; multi-light shadow + ACES HDR edge cases (`0 NaN/Inf`); live GPU `cs_5_0` shader math corner suite (`NaN`, `+Inf`, `-Inf`, `-0.0`, subnormal, `BFE`/`BFI`, `frexp`/`ldexp`); `Wave32` vs `Wave64` subgroup ballot & prefix-sum deterministic parity; `ExecuteIndirect` draw bounds & zero-count clamping; **4K (`3840x2160`) offscreen render & clean teardown**; 5-level mip-chain GPU `SampleLevel` verification; `1024x1024` `D32_FLOAT` shadow depth span check; consecutive PNG SHA-256 bit-exact repeatability; **multi-resolution matrix (`720p/1080p/1440p/4K` + RT OFF/ON)**; **built-in `EASU+RCAS` upscaler (`67%/58%/50%`)**; **post-FX stack (`SSAO`, `SSR`, `VolFog`, `TAA`, `Bloom+ACES`, `4x` complexity, `32` lights)**; **GPU ray-traced shadows & reflections**; **1080p pure-std HUD + Stress-Lab live composite**. |
 | `07_audio_spatial_48k` | **9** | 48 kHz azimuth panning (`> 12 dB` L/R isolation); Doppler pitch-shift strict monotonicity; Schroeder reverb 500 ms tail decay; **32-voice simultaneous saturation torture** (`tanh` limiter peak `<= 1.0`, `0` NaN/wrap); rapid voice spawn/kill click-free envelope check; `10,000`-cycle ring-buffer wraparound integrity; 48 kHz 2ch 4-voice spatial mix; live WASAPI shared-mode `48000 Hz` endpoint verification; `0` underruns & real-time budget verification. |
 | `08_input_window_pacing` | **11** | `CreateWindowExW` + message pump responsiveness; **`0x0` minimized window survival** (`SW_MINIMIZE`, zero div-by-zero); rapid multi-size resize storm (`1280x720 -> 960x540 -> 640x360 -> 1920x1080 -> 1280x720`); `XInputGetState` 4-slot poll; `XInputSetState` zero-rumble safety check; Winsock2 `127.0.0.1` TCP loopback echo; Winsock2 `127.0.0.1` UDP loopback echo; Winsock2 non-blocking `WSAEWOULDBLOCK` / refused socket error safety (`0` hangs); closed-loop 60 FPS waitable-timer frame pacer (`avg`, `1% low`, `0.1% low`, `jitter < 4%`); **live Stress-Lab settings mutation storm (`720p..4K`, VRAM `+256->0 MiB`, Auto-DRS, CPU/Audio pools)**; **HUD layout, mouse hit-test & nav verification (`720p..4K`, 0 overlaps)**. |
+| `09_heavy_adaptive_stress` | **16** | Procedural million-triangle citadel geometry & 32-batch indirect plan; **`ExecuteIndirect` multi-batch drawIndexed signature & Slot-1 instance IDs**; **`ExecuteIndirect` GPU `CountBuffer` clamping**; **compute CS UAV indirect-argument buffer generation**; 4K/2K/1K mipmapped PBR tile + 16 MiB storage buffer upload; live DXGI VRAM signal delta check; closed-loop proportional VRAM ramp; **bidirectional VRAM pressure eviction**; **headroom recovery & re-streaming**; active rotating shader sampling across streamed PBR tiles; **Heavy preset `720p` & `1080p` multi-million-triangle renders**; **Extreme preset double-geometry + 64-light + 2x ray/step render**; all-core `available_parallelism()` CPU scaling; **continuous 64-op overlapped IOCP streaming**; clean adaptive VRAM heap teardown (`0` leaks). |
 
 ## Building & Policy Checks from Source
 
@@ -149,7 +164,7 @@ cargo run --package xtask -- policy
 cargo run --package xtask -- package
 ```
 
-`cargo xtask package` outputs `dist/LayerBench-v0.3.0-windows-x86_64.zip` on Windows or `dist/LayerBench-v0.3.0-linux-x86_64.tar.gz` on Linux alongside `dist/SHA256SUMS.txt`.
+`cargo xtask package` outputs `dist/LayerBench-v0.4.0-windows-x86_64.zip` on Windows or `dist/LayerBench-v0.4.0-linux-x86_64.tar.gz` on Linux alongside `dist/SHA256SUMS.txt`.
 
 ## Procedural Asset Pack (`assets/layerbench_scene.pak`)
 

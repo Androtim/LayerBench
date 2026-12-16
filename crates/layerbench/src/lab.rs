@@ -1,8 +1,279 @@
 //! Portable Stress-Lab configuration, resolution matrix entries, Auto-DRS controller, and telemetry state.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+
+/// Workload preset (`Standard` baseline, `Heavy` AAA citadel stress, `Extreme` full-system saturation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkloadPreset {
+    #[default]
+    Standard,
+    Heavy,
+    Extreme,
+}
+
+impl WorkloadPreset {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Heavy, Self::Extreme];
+
+    pub fn from_str_cli(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" | "std" | "base" | "baseline" => Ok(Self::Standard),
+            "heavy" | "aaa" => Ok(Self::Heavy),
+            "extreme" | "ultra" | "max" => Ok(Self::Extreme),
+            other => Err(format!(
+                "Invalid --preset '{other}'. Expected: standard, heavy, or extreme"
+            )),
+        }
+    }
+
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Heavy => "heavy",
+            Self::Extreme => "extreme",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard (Baseline)",
+            Self::Heavy => "Heavy (AAA Citadel)",
+            Self::Extreme => "Extreme (Full Stress)",
+        }
+    }
+
+    pub fn stepped(self, dir: i32) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0) as i32;
+        Self::ALL[(idx + dir).rem_euclid(Self::ALL.len() as i32) as usize]
+    }
+}
+
+/// Closed-loop adaptive VRAM target (% of live DXGI / Vulkan local memory budget).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdaptiveVramTarget {
+    #[default]
+    Off,
+    Pct(u32),
+}
+
+impl AdaptiveVramTarget {
+    pub const PRESETS: [Self; 6] = [
+        Self::Off,
+        Self::Pct(50),
+        Self::Pct(75),
+        Self::Pct(80),
+        Self::Pct(85),
+        Self::Pct(92),
+    ];
+
+    pub fn from_str_cli(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim().to_ascii_lowercase();
+        if matches!(trimmed.as_str(), "off" | "0" | "0%" | "none") {
+            return Ok(Self::Off);
+        }
+        let num_str = trimmed.trim_end_matches('%');
+        let pct: u32 = num_str.parse().map_err(|_| {
+            format!(
+                "Invalid --vram-target '{s}'. Expected: off, 50%, 75%, 80%, 85%, 92% (or 10..95%)"
+            )
+        })?;
+        if !(10..=95).contains(&pct) {
+            return Err(format!(
+                "--vram-target {pct}% out of safe range (expected off or 10%..95%)"
+            ));
+        }
+        Ok(Self::Pct(pct))
+    }
+
+    pub const fn target_pct(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Pct(p) => Some(p),
+        }
+    }
+
+    pub fn cli_name(self) -> String {
+        match self {
+            Self::Off => "off".to_string(),
+            Self::Pct(p) => format!("{p}%"),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Off => "OFF".to_string(),
+            Self::Pct(p) => format!("{p}% of Budget"),
+        }
+    }
+
+    pub fn stepped(self, dir: i32) -> Self {
+        let idx = Self::PRESETS.iter().position(|&v| v == self).unwrap_or(0) as i32;
+        Self::PRESETS[(idx + dir).rem_euclid(Self::PRESETS.len() as i32) as usize]
+    }
+}
+
+/// Live GPU memory telemetry signal (DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` or Vulkan `VK_EXT_memory_budget`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuMemorySignal {
+    pub usage_mb: f64,
+    pub budget_mb: f64,
+    pub dedicated_mb: f64,
+}
+
+impl GpuMemorySignal {
+    pub fn headroom_mb(self) -> f64 {
+        self.budget_mb - self.usage_mb
+    }
+
+    pub fn usage_pct(self) -> f64 {
+        if self.budget_mb > 1.0 {
+            (self.usage_mb / self.budget_mb) * 100.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Closed-loop action produced by `AdaptiveVramController`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaptiveVramAction {
+    None,
+    StreamChunk { chunk_mb: u32 },
+    EvictOldest { count: usize },
+    ClearAll,
+}
+
+/// Summary snapshot of closed-loop VRAM streaming telemetry.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdaptiveVramStats {
+    pub resident_chunks: u32,
+    pub evicted_chunks: u64,
+    pub restreamed_chunks: u64,
+    pub streamed_mb: f64,
+    pub target_mb: f64,
+    pub safety_floor_mb: f64,
+}
+
+/// Hardware-agnostic closed-loop controller driving bidirectional VRAM texture/buffer streaming.
+/// Never uses hardcoded GPU model or VRAM-tier cliffs: scales strictly from live runtime budget & headroom.
+#[derive(Clone, Debug, Default)]
+pub struct AdaptiveVramController {
+    pub resident_chunks: usize,
+    pub resident_bytes: u64,
+    pub evicted_chunks_total: u64,
+    pub restreamed_chunks_total: u64,
+    pub has_reached_target_once: bool,
+    pub soft_ceiling_mb: Option<f64>,
+}
+
+impl AdaptiveVramController {
+    pub fn safety_floor_mb(budget_mb: f64) -> f64 {
+        (budget_mb * 0.075).clamp(96.0, 512.0)
+    }
+
+    pub fn target_mb(budget_mb: f64, target_pct: u32) -> f64 {
+        let floor = Self::safety_floor_mb(budget_mb);
+        let raw = budget_mb * (target_pct as f64 / 100.0);
+        raw.min((budget_mb - floor).max(0.0))
+    }
+
+    /// Evaluates one closed-loop control step from live runtime GPU memory signals.
+    pub fn evaluate_step(
+        &mut self,
+        signal: GpuMemorySignal,
+        target: AdaptiveVramTarget,
+    ) -> AdaptiveVramAction {
+        let Some(pct) = target.target_pct() else {
+            self.has_reached_target_once = false;
+            self.soft_ceiling_mb = None;
+            return if self.resident_chunks > 0 {
+                AdaptiveVramAction::ClearAll
+            } else {
+                AdaptiveVramAction::None
+            };
+        };
+
+        if signal.budget_mb < 256.0 {
+            return AdaptiveVramAction::None;
+        }
+
+        let safety_floor_mb = Self::safety_floor_mb(signal.budget_mb);
+        let desired_mb = Self::target_mb(signal.budget_mb, pct);
+        let headroom_mb = signal.headroom_mb();
+        let over_target_mb = desired_mb + signal.budget_mb * 0.04;
+
+        // Pressure / eviction branch: respond immediately if external allocations shrink headroom
+        if self.resident_chunks > 0
+            && (headroom_mb < safety_floor_mb || signal.usage_mb > over_target_mb)
+        {
+            let streamed_mb = self.resident_bytes as f64 / (1024.0 * 1024.0);
+            let avg_chunk_mb = (streamed_mb / self.resident_chunks as f64).max(64.0);
+            let deficit_vs_target = signal.usage_mb - desired_mb;
+            let deficit_vs_floor = safety_floor_mb - headroom_mb;
+            let to_free_mb = deficit_vs_target.max(deficit_vs_floor).max(1.0);
+            let count =
+                ((to_free_mb / avg_chunk_mb).ceil() as usize).clamp(1, self.resident_chunks);
+            return AdaptiveVramAction::EvictOldest { count };
+        }
+
+        // Ramp-up / recovery branch: stream 128 MiB far from target, 64 MiB near target
+        let ceiling_ok = self
+            .soft_ceiling_mb
+            .is_none_or(|c| signal.usage_mb + 64.0 <= c);
+        if ceiling_ok
+            && signal.usage_mb + 64.0 <= desired_mb
+            && headroom_mb >= safety_floor_mb + 64.0
+        {
+            let gap = desired_mb - signal.usage_mb;
+            let chunk_mb = if gap >= 256.0 && headroom_mb >= safety_floor_mb + 192.0 {
+                128
+            } else {
+                64
+            };
+            return AdaptiveVramAction::StreamChunk { chunk_mb };
+        }
+
+        if signal.usage_mb + 64.0 > desired_mb && self.resident_chunks > 0 {
+            self.has_reached_target_once = true;
+        }
+        AdaptiveVramAction::None
+    }
+
+    pub fn record_streamed(&mut self, bytes: u64) {
+        self.resident_chunks += 1;
+        self.resident_bytes += bytes;
+        if self.has_reached_target_once {
+            self.restreamed_chunks_total += 1;
+        }
+    }
+
+    pub fn record_evicted(&mut self, bytes: u64) {
+        self.resident_chunks = self.resident_chunks.saturating_sub(1);
+        self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
+        self.evicted_chunks_total += 1;
+    }
+
+    pub fn record_cleared(&mut self) {
+        self.evicted_chunks_total += self.resident_chunks as u64;
+        self.resident_chunks = 0;
+        self.resident_bytes = 0;
+    }
+
+    pub fn stats(&self, signal: GpuMemorySignal, target: AdaptiveVramTarget) -> AdaptiveVramStats {
+        let target_mb = target
+            .target_pct()
+            .map_or(0.0, |p| Self::target_mb(signal.budget_mb, p));
+        AdaptiveVramStats {
+            resident_chunks: self.resident_chunks as u32,
+            evicted_chunks: self.evicted_chunks_total,
+            restreamed_chunks: self.restreamed_chunks_total,
+            streamed_mb: self.resident_bytes as f64 / (1024.0 * 1024.0),
+            target_mb,
+            safety_floor_mb: Self::safety_floor_mb(signal.budget_mb),
+        }
+    }
+}
 
 /// Supported output resolution presets (`720p`, `1080p`, `1440p`, `4K`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -408,6 +679,8 @@ pub struct LabSettings {
     pub vram_pressure_mb: u32,
     pub cpu_workers: u32,
     pub audio_voices: u32,
+    pub workload_preset: WorkloadPreset,
+    pub vram_target: AdaptiveVramTarget,
     pub host_logical_cores: u32,
     pub rt_supported: bool,
     pub rt_tier: u32,
@@ -437,6 +710,8 @@ impl Default for LabSettings {
             vram_pressure_mb: 0,
             cpu_workers: 4.min(cores.max(1)),
             audio_voices: 0,
+            workload_preset: WorkloadPreset::Standard,
+            vram_target: AdaptiveVramTarget::Off,
             host_logical_cores: cores,
             rt_supported: false,
             rt_tier: 0,
@@ -466,6 +741,8 @@ impl LabSettings {
             vram_pressure_mb: 0,
             cpu_workers: 1,
             audio_voices: 0,
+            workload_preset: WorkloadPreset::Standard,
+            vram_target: AdaptiveVramTarget::Off,
             host_logical_cores: std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(4),
@@ -474,10 +751,68 @@ impl LabSettings {
         }
     }
 
+    /// Applies all preset parameters for `Standard`, `Heavy`, or `Extreme` workloads.
+    pub fn apply_workload_preset(&mut self, preset: WorkloadPreset) {
+        self.workload_preset = preset;
+        match preset {
+            WorkloadPreset::Standard => {
+                self.rt_mode = RtMode::Off;
+                self.soft_shadows = SoftShadowMode::High;
+                self.ssao = false;
+                self.ssr = false;
+                self.volumetric_fog = false;
+                self.taa = false;
+                self.bloom_aces = true;
+                self.complexity = ComplexityLevel::X1;
+                self.point_lights = 2;
+                self.vram_target = AdaptiveVramTarget::Off;
+                self.cpu_workers = 4.min(self.host_logical_cores.max(1));
+            }
+            WorkloadPreset::Heavy => {
+                self.rt_mode = if self.rt_supported {
+                    RtMode::ShadowsAndReflections
+                } else {
+                    RtMode::Off
+                };
+                self.soft_shadows = SoftShadowMode::High;
+                self.ssao = true;
+                self.ssr = true;
+                self.volumetric_fog = true;
+                self.taa = true;
+                self.bloom_aces = true;
+                self.complexity = ComplexityLevel::X16;
+                self.point_lights = 32;
+                self.vram_target = AdaptiveVramTarget::Pct(80);
+                self.cpu_workers =
+                    (self.host_logical_cores / 2).clamp(4, self.host_logical_cores.max(4));
+            }
+            WorkloadPreset::Extreme => {
+                self.rt_mode = if self.rt_supported {
+                    RtMode::ShadowsAndReflections
+                } else {
+                    RtMode::Off
+                };
+                self.soft_shadows = SoftShadowMode::High;
+                self.ssao = true;
+                self.ssr = true;
+                self.volumetric_fog = true;
+                self.taa = true;
+                self.bloom_aces = true;
+                self.complexity = ComplexityLevel::X64;
+                self.point_lights = 64;
+                self.vram_target = AdaptiveVramTarget::Pct(85);
+                self.cpu_workers = self.host_logical_cores.max(1);
+            }
+        }
+        self.sanitize();
+    }
+
     /// Returns whether active settings have any extra post-processing, dynamic lights, or complexity
     /// beyond the deterministic CPU reference scene.
     pub fn is_reference_exact_mode(&self) -> bool {
-        self.upscaler == UpscalerMode::Native
+        self.workload_preset == WorkloadPreset::Standard
+            && self.vram_target == AdaptiveVramTarget::Off
+            && self.upscaler == UpscalerMode::Native
             && !self.auto_drs
             && self.rcas_sharpness_pct == 0
             && self.rt_mode == RtMode::Off
@@ -547,12 +882,15 @@ impl LabSettings {
         if !self.rt_supported {
             self.rt_mode = RtMode::Off;
         }
+        if let AdaptiveVramTarget::Pct(p) = self.vram_target {
+            self.vram_target = AdaptiveVramTarget::Pct(p.clamp(10, 95));
+        }
         let ceil = self.upscaler.scale_pct();
         self.drs_current_pct = self.drs_current_pct.clamp(50, ceil);
     }
 }
 
-/// Interactive setting row IDs (matching the 17 Stress-Lab items + 3 live burst actions + vendor plugin row).
+/// Interactive setting row IDs (17 baseline controls + #18 Workload Preset + #19 Adaptive VRAM + 3 burst actions + vendor plugin row).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudItem {
     Resolution = 0,
@@ -572,14 +910,16 @@ pub enum HudItem {
     VramPressure = 14,
     CpuWorkers = 15,
     AudioVoices = 16,
-    BurstVeh = 17,
-    BurstIocp = 18,
-    BurstResize = 19,
-    VendorPlugins = 20,
+    WorkloadPreset = 17,
+    AdaptiveVram = 18,
+    BurstVeh = 19,
+    BurstIocp = 20,
+    BurstResize = 21,
+    VendorPlugins = 22,
 }
 
 impl HudItem {
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 23;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Resolution,
         Self::Upscaler,
@@ -598,6 +938,8 @@ impl HudItem {
         Self::VramPressure,
         Self::CpuWorkers,
         Self::AudioVoices,
+        Self::WorkloadPreset,
+        Self::AdaptiveVram,
         Self::BurstVeh,
         Self::BurstIocp,
         Self::BurstResize,
@@ -635,6 +977,8 @@ impl HudItem {
             Self::VramPressure => "VRAM Pressure",
             Self::CpuWorkers => "CPU Stress Workers",
             Self::AudioVoices => "48kHz Audio Voices",
+            Self::WorkloadPreset => "Workload Preset",
+            Self::AdaptiveVram => "Adaptive VRAM",
             Self::BurstVeh => "[Fire VEH/PAGE_GUARD Burst]",
             Self::BurstIocp => "[Fire 64-Op IOCP VFS Burst]",
             Self::BurstResize => "[Fire 0x0 Resize Recovery]",
@@ -735,6 +1079,15 @@ impl LabSettings {
                 self.audio_voices = cycle_u32(&AUDIO_VOICE_PRESETS, self.audio_voices, step);
                 HudAction::SettingChanged
             }
+            HudItem::WorkloadPreset => {
+                let next = self.workload_preset.stepped(step);
+                self.apply_workload_preset(next);
+                HudAction::SettingChanged
+            }
+            HudItem::AdaptiveVram => {
+                self.vram_target = self.vram_target.stepped(step);
+                HudAction::SettingChanged
+            }
             HudItem::BurstVeh => HudAction::FireVehBurst,
             HudItem::BurstIocp => HudAction::FireIocpBurst,
             HudItem::BurstResize => HudAction::FireResizeBurst,
@@ -786,6 +1139,8 @@ impl LabSettings {
                 let double_cores = self.host_logical_cores.max(1) * 2;
                 if self.cpu_workers == double_cores {
                     format!("{double_cores} (2x Cores)")
+                } else if self.cpu_workers == self.host_logical_cores {
+                    format!("{} (All Cores)", self.cpu_workers)
                 } else {
                     format!("{} Workers", self.cpu_workers)
                 }
@@ -797,6 +1152,8 @@ impl LabSettings {
                     format!("{} Voices", self.audio_voices)
                 }
             }
+            HudItem::WorkloadPreset => self.workload_preset.label().to_string(),
+            HudItem::AdaptiveVram => self.vram_target.label(),
             HudItem::BurstVeh => burst_status.veh.clone(),
             HudItem::BurstIocp => burst_status.iocp.clone(),
             HudItem::BurstResize => burst_status.resize.clone(),
@@ -853,6 +1210,15 @@ pub struct TelemetrySnapshot {
     pub frame_ms: f64,
     pub vram_used_mb: f64,
     pub vram_budget_mb: f64,
+    pub triangles_per_frame: u64,
+    pub draw_calls: u32,
+    pub indirect_batches: u32,
+    pub streamed_chunks_resident: u32,
+    pub streamed_chunks_evicted: u64,
+    pub streamed_vram_mb: f64,
+    pub cpu_active_workers: u32,
+    pub cpu_total_cores: u32,
+    pub iocp_mb_per_sec: f64,
     pub gpu_name: String,
     pub backend_tag: String,
     pub paused: bool,
@@ -862,6 +1228,9 @@ pub struct TelemetrySnapshot {
 
 impl Default for TelemetrySnapshot {
     fn default() -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4);
         Self {
             fps: 60.0,
             one_pct_low_fps: 58.0,
@@ -870,6 +1239,15 @@ impl Default for TelemetrySnapshot {
             frame_ms: 16.67,
             vram_used_mb: 128.0,
             vram_budget_mb: 7181.0,
+            triangles_per_frame: 1_560,
+            draw_calls: 12,
+            indirect_batches: 0,
+            streamed_chunks_resident: 0,
+            streamed_chunks_evicted: 0,
+            streamed_vram_mb: 0.0,
+            cpu_active_workers: 4.min(cores),
+            cpu_total_cores: cores,
+            iocp_mb_per_sec: 0.0,
             gpu_name: "D3D12 Hardware Adapter".to_string(),
             backend_tag: "D3D12".to_string(),
             paused: false,
@@ -921,6 +1299,8 @@ pub struct ResolutionMatrixEntry {
     pub vram_used_mb: f64,
     pub vram_budget_mb: f64,
     pub ssim: f64,
+    pub triangles_per_frame: u64,
+    pub indirect_batches: u32,
 }
 
 /// Live dynamically-resizable CPU stress worker pool used by interactive Stress-Lab mode.
@@ -934,6 +1314,7 @@ struct PoolShared {
     cv: Condvar,
     target_count: AtomicUsize,
     work_ticks: AtomicUsize,
+    heavy_stress: AtomicBool,
 }
 
 impl LiveCpuWorkerPool {
@@ -943,6 +1324,7 @@ impl LiveCpuWorkerPool {
             cv: Condvar::new(),
             target_count: AtomicUsize::new(0),
             work_ticks: AtomicUsize::new(0),
+            heavy_stress: AtomicBool::new(false),
         });
         let mut pool = Self {
             shared,
@@ -950,6 +1332,10 @@ impl LiveCpuWorkerPool {
         };
         pool.set_worker_count(initial_workers);
         pool
+    }
+
+    pub fn set_heavy_stress(&self, enabled: bool) {
+        self.shared.heavy_stress.store(enabled, Ordering::Release);
     }
 
     pub fn set_worker_count(&mut self, count: usize) {
@@ -962,6 +1348,7 @@ impl LiveCpuWorkerPool {
             let s = Arc::clone(&self.shared);
             let handle = thread::spawn(move || {
                 let mut acc = (idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7;
+                let mut fp = (idx as f64) * 0.125 + 1.0;
                 loop {
                     {
                         let stop = s.lock.lock().unwrap();
@@ -969,15 +1356,25 @@ impl LiveCpuWorkerPool {
                             break;
                         }
                     }
-                    // Deterministic synchronization + lightweight integer work
-                    for _ in 0..512 {
+                    let heavy = s.heavy_stress.load(Ordering::Relaxed);
+                    let iters = if heavy { 65_536 } else { 512 };
+                    for k in 0..iters {
                         acc = acc
                             .wrapping_mul(6364136223846793005)
                             .wrapping_add(1442695040888963407);
+                        if heavy && (k & 15) == 0 {
+                            fp = (fp * 1.0000001 + (acc & 7) as f64 * 0.0001).sin().abs() + 0.5;
+                        }
                     }
-                    s.work_ticks
-                        .fetch_add((acc & 1) as usize, Ordering::Relaxed);
-                    thread::sleep(std::time::Duration::from_millis(2));
+                    s.work_ticks.fetch_add(
+                        ((acc & 1) as usize) + usize::from(fp > 0.0),
+                        Ordering::Relaxed,
+                    );
+                    if heavy {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(std::time::Duration::from_millis(2));
+                    }
                 }
             });
             self.workers.push(handle);
@@ -1099,5 +1496,98 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(12));
         pool.set_worker_count(1);
         assert_eq!(pool.active_count(), 1);
+    }
+
+    #[test]
+    fn adaptive_vram_controller_scales_proportionally_and_adapts_bidirectionally() {
+        // Scales proportionally on 8 GB, 16 GB, and 32 GB budgets with zero hardcoded GPU cliffs
+        for (budget_mb, expected_min_mb, expected_max_mb) in [
+            (7181.0, 5600.0, 5850.0),
+            (15800.0, 12500.0, 12800.0),
+            (31800.0, 25200.0, 25600.0),
+        ] {
+            let mut ctrl = AdaptiveVramController::default();
+            let mut usage_mb = 200.0;
+            let target = AdaptiveVramTarget::Pct(80);
+            for _ in 0..300 {
+                let sig = GpuMemorySignal {
+                    usage_mb,
+                    budget_mb,
+                    dedicated_mb: budget_mb,
+                };
+                match ctrl.evaluate_step(sig, target) {
+                    AdaptiveVramAction::StreamChunk { chunk_mb } => {
+                        usage_mb += chunk_mb as f64;
+                        ctrl.record_streamed((chunk_mb as u64) * 1024 * 1024);
+                    }
+                    AdaptiveVramAction::None => break,
+                    other => panic!("Unexpected action during ramp: {other:?}"),
+                }
+            }
+            assert!(
+                (expected_min_mb..=expected_max_mb).contains(&usage_mb),
+                "Budget {budget_mb} ramped to {usage_mb}, expected [{expected_min_mb}..{expected_max_mb}]"
+            );
+        }
+
+        // Bidirectional adaptation: external app steals 2.5 GB -> immediate eviction -> headroom returns -> re-stream
+        let mut ctrl = AdaptiveVramController::default();
+        let mut streamed_mb = 0.0;
+        let base_budget = 7181.0;
+        let target = AdaptiveVramTarget::Pct(80);
+        loop {
+            let sig = GpuMemorySignal {
+                usage_mb: 256.0 + streamed_mb,
+                budget_mb: base_budget,
+                dedicated_mb: 8188.0,
+            };
+            match ctrl.evaluate_step(sig, target) {
+                AdaptiveVramAction::StreamChunk { chunk_mb } => {
+                    streamed_mb += chunk_mb as f64;
+                    ctrl.record_streamed((chunk_mb as u64) * 1024 * 1024);
+                }
+                _ => break,
+            }
+        }
+        assert!(ctrl.resident_chunks > 10);
+
+        // External app allocates 2500 MiB -> DXGI budget shrinks from 7181 -> 4681 MiB
+        let pressured_budget = base_budget - 2500.0;
+        let sig_pressure = GpuMemorySignal {
+            usage_mb: 256.0 + streamed_mb,
+            budget_mb: pressured_budget,
+            dedicated_mb: 8188.0,
+        };
+        match ctrl.evaluate_step(sig_pressure, target) {
+            AdaptiveVramAction::EvictOldest { count } => {
+                assert!(count > 0);
+                for _ in 0..count {
+                    let chunk =
+                        (ctrl.resident_bytes / ctrl.resident_chunks as u64).max(64 * 1024 * 1024);
+                    ctrl.record_evicted(chunk);
+                    streamed_mb -= chunk as f64 / (1024.0 * 1024.0);
+                }
+            }
+            other => panic!("Expected eviction under pressure, got {other:?}"),
+        }
+        assert!(ctrl.evicted_chunks_total > 0);
+        assert!(
+            pressured_budget - (256.0 + streamed_mb)
+                >= AdaptiveVramController::safety_floor_mb(pressured_budget)
+        );
+
+        // External app closes -> budget returns to 7181 MiB -> controller smoothly re-streams
+        let sig_recover = GpuMemorySignal {
+            usage_mb: 256.0 + streamed_mb,
+            budget_mb: base_budget,
+            dedicated_mb: 8188.0,
+        };
+        match ctrl.evaluate_step(sig_recover, target) {
+            AdaptiveVramAction::StreamChunk { chunk_mb } => {
+                ctrl.record_streamed((chunk_mb as u64) * 1024 * 1024);
+            }
+            other => panic!("Expected recovery stream, got {other:?}"),
+        }
+        assert!(ctrl.restreamed_chunks_total > 0);
     }
 }

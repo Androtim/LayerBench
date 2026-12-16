@@ -1,5 +1,6 @@
 //! Win64 platform suite runner and interactive launcher.
 
+pub mod d3d12_heavy;
 pub mod d3d12_probe;
 pub mod d3d12_scene;
 pub mod d3d12_v3;
@@ -12,7 +13,10 @@ pub mod vfs;
 pub mod wasapi;
 pub mod window;
 
-use self::dx12::{Dx12Procs, acquire_best_adapter, create_dxgi_factory4};
+use self::dx12::{
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, Dx12Procs, IID_IDXGIADAPTER3, acquire_best_adapter,
+    adapter3_query_video_memory_info, create_dxgi_factory4,
+};
 use self::ffi::{GetSystemInfo, SYSTEM_INFO, from_wide_z};
 use crate::lab::{LabSettings, ResolutionMatrixEntry};
 use crate::pak::{AssetPack, ensure_and_verify_pak};
@@ -60,12 +64,19 @@ pub fn run_all_suites(
         suites.push(d3d12_probe::run_suite(&mut host, torture));
     } else if let Ok(procs) = Dx12Procs::load()
         && let Ok(factory) = create_dxgi_factory4(&procs)
-        && let Ok((_, desc1, _)) = acquire_best_adapter(&factory)
+        && let Ok((adapter1, desc1, _)) = acquire_best_adapter(&factory)
     {
         host.gpu_adapter = from_wide_z(&desc1.Description);
         host.gpu_vendor_id = desc1.VendorId;
         host.gpu_device_id = desc1.DeviceId;
         host.vram_dedicated_mb = desc1.DedicatedVideoMemory as f64 / (1024.0 * 1024.0);
+        if let Ok(ad3) = unsafe { adapter1.query_interface::<std::ffi::c_void>(&IID_IDXGIADAPTER3) }
+            && let Ok(info) =
+                adapter3_query_video_memory_info(&ad3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
+        {
+            host.vram_budget_mb = info.Budget as f64 / (1024.0 * 1024.0);
+            host.vram_usage_mb = info.CurrentUsage as f64 / (1024.0 * 1024.0);
+        }
     }
 
     let need_06 = suite_matches_filter("06_3d_scene_rendering_shaders", filter);
@@ -90,6 +101,13 @@ pub fn run_all_suites(
 
     if suite_matches_filter("08_input_window_pacing", filter) {
         suites.push(window::run_suite(pak_path, torture));
+    }
+
+    if suite_matches_filter("09_heavy_adaptive_stress", filter) {
+        if pak_opt.is_none() {
+            pak_opt = ensure_and_verify_pak(pak_path).ok();
+        }
+        suites.push(d3d12_heavy::run_suite(pak_path, pak_opt.as_ref(), opts));
     }
 
     GauntletOutput {

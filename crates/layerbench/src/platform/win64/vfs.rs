@@ -20,6 +20,10 @@ use crate::sha256::to_hex;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 struct HandleGuard(HANDLE);
 impl Drop for HandleGuard {
@@ -813,4 +817,198 @@ pub fn run_suite(pak_path: &Path, torture: bool) -> (SuiteResult, Option<AssetPa
         },
         pak_opt,
     )
+}
+
+/// Continuous 64-op overlapped IOCP async I/O streaming worker used in `Extreme` workload mode.
+pub struct LiveIocpStreamWorker {
+    stop: Arc<AtomicBool>,
+    bytes_streamed: Arc<AtomicU64>,
+    ops_completed: Arc<AtomicU64>,
+    errors: Arc<AtomicU64>,
+    started_at: Instant,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LiveIocpStreamWorker {
+    pub fn start(pak_path: &Path) -> Result<Self, String> {
+        ensure_and_verify_pak(pak_path)?;
+        let wide_pak = to_wide(&pak_path.to_string_lossy());
+        let stop = Arc::new(AtomicBool::new(false));
+        let bytes_streamed = Arc::new(AtomicU64::new(0));
+        let ops_completed = Arc::new(AtomicU64::new(0));
+        let errors = Arc::new(AtomicU64::new(0));
+
+        let stop_t = Arc::clone(&stop);
+        let bytes_t = Arc::clone(&bytes_streamed);
+        let ops_t = Arc::clone(&ops_completed);
+        let err_t = Arc::clone(&errors);
+
+        let handle = thread::spawn(move || {
+            let file_h = HandleGuard(unsafe {
+                CreateFileW(
+                    wide_pak.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            });
+            if file_h.0 == INVALID_HANDLE_VALUE {
+                err_t.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let mut file_size_i64 = 0i64;
+            if unsafe { GetFileSizeEx(file_h.0, &mut file_size_i64) } == 0 || file_size_i64 <= 0 {
+                err_t.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let total_size = file_size_i64 as usize;
+            let iocp = HandleGuard(unsafe {
+                CreateIoCompletionPort(file_h.0, ptr::null_mut(), 0x4C42_4558, 4)
+            });
+            if iocp.0.is_null() {
+                err_t.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+
+            const IN_FLIGHT: usize = 64;
+            let chunk: usize = (total_size / IN_FLIGHT).clamp(1024, 4096);
+            struct Slot {
+                ov: OVERLAPPED,
+                buf: Vec<u8>,
+                active: bool,
+            }
+            let mut slots: Vec<Slot> = (0..IN_FLIGHT)
+                .map(|_| Slot {
+                    ov: OVERLAPPED::default(),
+                    buf: vec![0u8; chunk],
+                    active: false,
+                })
+                .collect();
+
+            let mut next_offset = 0usize;
+            let mut in_flight = 0usize;
+
+            let submit_slot = |slot: &mut Slot, off: &mut usize| -> bool {
+                let cur_off = *off;
+                let to_read = (total_size - cur_off).min(chunk);
+                *off = if cur_off + to_read >= total_size {
+                    0
+                } else {
+                    cur_off + to_read
+                };
+                slot.ov = OVERLAPPED::default();
+                slot.ov.Offset = (cur_off as u64 & 0xFFFF_FFFF) as u32;
+                slot.ov.OffsetHigh = ((cur_off as u64) >> 32) as u32;
+                slot.active = true;
+                let mut imm = 0u32;
+                let ok = unsafe {
+                    ReadFile(
+                        file_h.0,
+                        slot.buf.as_mut_ptr() as *mut c_void,
+                        to_read as u32,
+                        &mut imm,
+                        &mut slot.ov,
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_IO_PENDING {
+                        slot.active = false;
+                        return false;
+                    }
+                }
+                true
+            };
+
+            for slot in &mut slots {
+                if submit_slot(slot, &mut next_offset) {
+                    in_flight += 1;
+                } else {
+                    err_t.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            while in_flight > 0 {
+                let mut xfer = 0u32;
+                let mut key = 0usize;
+                let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
+                let ok = unsafe {
+                    GetQueuedCompletionStatus(iocp.0, &mut xfer, &mut key, &mut ov_ptr, 50)
+                };
+                if ok == 0 || ov_ptr.is_null() {
+                    if stop_t.load(Ordering::Acquire) {
+                        if let Some(cancel) = resolve_cancel_io_ex() {
+                            unsafe { cancel(file_h.0, ptr::null_mut()) };
+                        }
+                        // Drain remaining slots cleanly with short timeout
+                        if ov_ptr.is_null() {
+                            break;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                in_flight -= 1;
+                bytes_t.fetch_add(xfer as u64, Ordering::Relaxed);
+                ops_t.fetch_add(1, Ordering::Relaxed);
+
+                if let Some(slot) = slots
+                    .iter_mut()
+                    .find(|s| s.active && std::ptr::eq(&raw const s.ov, ov_ptr))
+                {
+                    slot.active = false;
+                    if !stop_t.load(Ordering::Acquire) {
+                        if submit_slot(slot, &mut next_offset) {
+                            in_flight += 1;
+                        } else {
+                            err_t.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                if !stop_t.load(Ordering::Acquire)
+                    && ops_t.load(Ordering::Relaxed).is_multiple_of(256)
+                {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        Ok(Self {
+            stop,
+            bytes_streamed,
+            ops_completed,
+            errors,
+            started_at: Instant::now(),
+            thread: Some(handle),
+        })
+    }
+
+    pub fn ops_completed(&self) -> u64 {
+        self.ops_completed.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes_streamed(&self) -> u64 {
+        self.bytes_streamed.load(Ordering::Relaxed)
+    }
+
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    pub fn mb_per_sec(&self) -> f64 {
+        let secs = self.started_at.elapsed().as_secs_f64().max(0.001);
+        (self.bytes_streamed() as f64 / (1024.0 * 1024.0)) / secs
+    }
+}
+
+impl Drop for LiveIocpStreamWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
 }

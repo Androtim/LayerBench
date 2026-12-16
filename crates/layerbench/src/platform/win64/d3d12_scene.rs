@@ -386,10 +386,12 @@ pub fn run_suite(
                 entries
                     .iter()
                     .find(|e| e.width == 3840 && e.rt_mode == "off")
+                    .or_else(|| entries.iter().find(|e| e.width == 3840))
                     .map_or(0.0, |e| e.avg_fps),
                 entries
                     .iter()
                     .find(|e| e.width == 3840 && e.rt_mode == "off")
+                    .or_else(|| entries.iter().find(|e| e.width == 3840))
                     .map_or(0.0, |e| e.ssim),
             );
             *matrix_out = entries;

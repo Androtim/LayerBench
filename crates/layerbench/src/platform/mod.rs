@@ -10,7 +10,7 @@ pub mod portable;
 #[cfg(windows)]
 pub mod win64;
 
-pub const ALL_SUITE_IDS: [&str; 8] = [
+pub const ALL_SUITE_IDS: [&str; 9] = [
     "01_pe64_loader_tls",
     "02_cpu_threads_sync",
     "03_exceptions_veh_guard",
@@ -19,6 +19,7 @@ pub const ALL_SUITE_IDS: [&str; 8] = [
     "06_3d_scene_rendering_shaders",
     "07_audio_spatial_48k",
     "08_input_window_pacing",
+    "09_heavy_adaptive_stress",
 ];
 
 /// Execution options for the conformance gauntlet.

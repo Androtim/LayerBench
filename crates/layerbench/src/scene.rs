@@ -1287,7 +1287,7 @@ pub fn downsample_rgba_box(src_w: u32, src_h: u32, src: &[u8], dst_w: u32, dst_h
     out
 }
 
-/// Extended per-draw constant buffer for the v0.3.0 multi-pass render graph (432 bytes <= 512 CB stride).
+/// Extended per-draw constant buffer for the v0.4.0 multi-pass render graph (448 bytes <= 512 CB stride).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct FrameConstantsV3 {
@@ -1312,6 +1312,8 @@ pub struct FrameConstantsV3 {
     pub fx_flags2: [u32; 4],
     /// `[rt_prim_count, use_instancing, frame_index, blur_axis]`
     pub extra_flags: [u32; 4],
+    /// `[streamed_tex_count, extreme_rt_mult, streamed_buf_words, heavy_scene_on]`
+    pub heavy_flags: [u32; 4],
 }
 
 /// GPU instanced cluster transform & color tint (`1x/4x/16x/64x` complexity).
@@ -1367,6 +1369,8 @@ pub fn build_frame_constants_v3(
     rt_prim_count: u32,
     use_instancing: bool,
     blur_axis: u32,
+    streamed_tex_count: u32,
+    streamed_buf_words: u32,
 ) -> FrameConstantsV3 {
     let fov_y = 44.0f32.to_radians();
     let aspect = (out_w.max(1) as f32) / (out_h.max(1) as f32);
@@ -1392,6 +1396,13 @@ pub fn build_frame_constants_v3(
     );
     let light_proj = Mat4::ortho_lh(-9.5, 9.5, -9.5, 9.5, 1.0, 34.0);
     let light_vp = light_proj.mul_mat4(light_view);
+
+    let extreme_mult = if settings.workload_preset == crate::lab::WorkloadPreset::Extreme {
+        2
+    } else {
+        1
+    };
+    let heavy_on = u32::from(settings.workload_preset != crate::lab::WorkloadPreset::Standard);
 
     FrameConstantsV3 {
         model: model.to_flat_array(),
@@ -1438,6 +1449,12 @@ pub fn build_frame_constants_v3(
             u32::from(use_instancing),
             frame_index,
             blur_axis,
+        ],
+        heavy_flags: [
+            streamed_tex_count,
+            extreme_mult,
+            streamed_buf_words,
+            heavy_on,
         ],
     }
 }
@@ -1509,6 +1526,39 @@ pub fn build_point_lights(count: u32, anim_time: f32) -> Vec<PointLightGpu> {
     lights
 }
 
+/// Builds analytical scene ray-tracing primitives (`Heavy` uses 24-32 prims, `Extreme` doubles up to 56 prims).
+pub fn build_rt_primitives_for_preset(
+    preset: crate::lab::WorkloadPreset,
+    anim_time: f32,
+) -> Vec<RtPrimitiveGpu> {
+    let mut prims = build_rt_primitives(anim_time);
+    if preset == crate::lab::WorkloadPreset::Extreme {
+        let lift_y = 2.08 + (anim_time * 1.4).sin() * 0.10;
+        for i in 0..24 {
+            let a = (i as f32) * (std::f32::consts::TAU / 24.0) + 0.12;
+            prims.push(RtPrimitiveGpu {
+                center_radius: [a.cos() * 9.8, 2.3, a.sin() * 9.8, 0.0],
+                extents_kind: [0.40, 2.3, 0.40, 1.0],
+                albedo_metal: [0.82, 0.74, 0.64, 0.12],
+            });
+        }
+        for j in 0..8 {
+            let a = -anim_time * 0.42 + (j as f32) * (std::f32::consts::TAU / 8.0);
+            prims.push(RtPrimitiveGpu {
+                center_radius: [
+                    a.cos() * 7.8,
+                    lift_y * 0.75 + 0.12 * (a * 2.0).sin(),
+                    a.sin() * 7.8,
+                    0.42,
+                ],
+                extents_kind: [0.0, 0.0, 0.0, 0.0],
+                albedo_metal: [0.46, 0.88, 1.0, 0.90],
+            });
+        }
+    }
+    prims
+}
+
 /// Builds analytical scene ray-tracing primitives matching the architectural pillars, plinth, and orbiting core.
 pub fn build_rt_primitives(anim_time: f32) -> Vec<RtPrimitiveGpu> {
     let mut prims = Vec::with_capacity(24);
@@ -1553,8 +1603,9 @@ pub fn build_rt_primitives(anim_time: f32) -> Vec<RtPrimitiveGpu> {
     prims
 }
 
-/// Complete v0.3.0 HLSL shader suite (`vs_5_0` / `ps_5_0`) powering PBR, RT shadows+reflections,
-/// 64 point lights, SSAO, SSR, Volumetric Light-Shaft Fog, TAA, Bloom, EASU+RCAS upscaling, and HUD overlay.
+/// Complete v0.4.0 HLSL shader suite (`vs_5_0` / `ps_5_0`) powering PBR, RT shadows+reflections,
+/// 64 point lights, SSAO, SSR, Volumetric Light-Shaft Fog, TAA, Bloom, EASU+RCAS upscaling,
+/// rotating streamed VRAM texture sampling, and HUD overlay.
 pub const SCENE_V3_HLSL_SOURCE: &str = r#"
 cbuffer FrameCB : register(b0)
 {
@@ -1573,6 +1624,7 @@ cbuffer FrameCB : register(b0)
     uint4  u_fx;              // shadow_mode, rt_mode, ssao_on, ssr_on
     uint4  u_fx2;             // fog_on, taa_on, bloom_aces_on, light_count
     uint4  u_extra;           // rt_prim_count, use_instancing, frame_index, blur_axis
+    uint4  u_heavy;           // streamed_tex_count, extreme_rt_mult, streamed_buf_words, heavy_scene_on
 };
 
 struct InstanceData
@@ -1603,6 +1655,16 @@ StructuredBuffer<InstanceData>   buf_instances : register(t5);
 StructuredBuffer<RtPrimitiveGpu> buf_rt_prims  : register(t6);
 StructuredBuffer<PointLightGpu>  buf_lights    : register(t7);
 
+Texture2D<float4> tex_stream0 : register(t8);
+Texture2D<float4> tex_stream1 : register(t9);
+Texture2D<float4> tex_stream2 : register(t10);
+Texture2D<float4> tex_stream3 : register(t11);
+Texture2D<float4> tex_stream4 : register(t12);
+Texture2D<float4> tex_stream5 : register(t13);
+Texture2D<float4> tex_stream6 : register(t14);
+Texture2D<float4> tex_stream7 : register(t15);
+StructuredBuffer<uint> buf_stream_geom : register(t16);
+
 SamplerState samp_linear : register(s0);
 SamplerState samp_point  : register(s1);
 
@@ -1613,6 +1675,7 @@ struct VSInput
     float2 uv       : TEXCOORD0;
     float4 color    : COLOR0;
     float4 material : TEXCOORD1;
+    uint   inst_idx : TEXCOORD2;
 };
 
 struct QuadOut
@@ -1692,9 +1755,10 @@ SkyMRT PS_Sky_HDR(QuadOut i)
     return o;
 }
 
-float4 VS_Shadow_V3(VSInput v, uint inst_id : SV_InstanceID) : SV_POSITION
+float4 VS_Shadow_V3(VSInput v) : SV_POSITION
 {
-    row_major float4x4 m = (u_extra.y != 0u) ? buf_instances[inst_id].model : u_model;
+    uint iid = v.inst_idx;
+    row_major float4x4 m = (u_extra.y != 0u) ? buf_instances[iid].model : u_model;
     float4 world = mul(float4(v.pos, 1.0f), m);
     return mul(world, u_light_vp);
 }
@@ -1709,11 +1773,12 @@ struct SceneOut
     float4 material  : TEXCOORD3;
 };
 
-SceneOut VS_Scene_V3(VSInput v, uint inst_id : SV_InstanceID)
+SceneOut VS_Scene_V3(VSInput v)
 {
     SceneOut o;
-    row_major float4x4 m = (u_extra.y != 0u) ? buf_instances[inst_id].model : u_model;
-    float4 tint = (u_extra.y != 0u) ? buf_instances[inst_id].tint : float4(1.0f, 1.0f, 1.0f, 1.0f);
+    uint iid = v.inst_idx;
+    row_major float4x4 m = (u_extra.y != 0u) ? buf_instances[iid].model : u_model;
+    float4 tint = (u_extra.y != 0u) ? buf_instances[iid].tint : float4(1.0f, 1.0f, 1.0f, 1.0f);
     float4 world = mul(float4(v.pos, 1.0f), m);
     o.pos = mul(world, u_view_proj);
     o.world_pos = world.xyz;
@@ -1721,7 +1786,26 @@ SceneOut VS_Scene_V3(VSInput v, uint inst_id : SV_InstanceID)
     o.uv = v.uv;
     o.color = v.color * tint;
     o.material = v.material;
+    if (u_heavy.z > 0u)
+    {
+        uint s_idx = (iid * 17u + u_extra.z * 7u) % u_heavy.z;
+        uint s_word = buf_stream_geom[s_idx];
+        o.material.w = frac(v.material.w + float(s_word & 255u) / 255.0f * 0.02f);
+    }
     return o;
+}
+
+float4 SampleStreamedTile(uint slot, float2 uv)
+{
+    uint s = slot & 7u;
+    if (s == 0u) return tex_stream0.SampleLevel(samp_linear, uv, 0.0f);
+    if (s == 1u) return tex_stream1.SampleLevel(samp_linear, uv, 0.0f);
+    if (s == 2u) return tex_stream2.SampleLevel(samp_linear, uv, 0.0f);
+    if (s == 3u) return tex_stream3.SampleLevel(samp_linear, uv, 0.0f);
+    if (s == 4u) return tex_stream4.SampleLevel(samp_linear, uv, 0.0f);
+    if (s == 5u) return tex_stream5.SampleLevel(samp_linear, uv, 0.0f);
+    if (s == 6u) return tex_stream6.SampleLevel(samp_linear, uv, 0.0f);
+    return tex_stream7.SampleLevel(samp_linear, uv, 0.0f);
 }
 
 float SampleShadowMode(float3 world_pos, float3 normal, float3 sun_dir, uint mode)
@@ -1800,7 +1884,7 @@ float IntersectBox(float3 ro, float3 rd, float3 center, float3 ext, out float3 o
 
 float TraceRtShadow(float3 ro, float3 rd)
 {
-    uint n = min(u_extra.x, 32u);
+    uint n = min(u_extra.x, 64u);
     float occ = 1.0f;
     for (uint i = 0u; i < n; i++)
     {
@@ -1819,7 +1903,7 @@ float TraceRtShadow(float3 ro, float3 rd)
 
 float3 TraceRtReflection(float3 ro, float3 rd, float3 sun_dir)
 {
-    uint n = min(u_extra.x, 32u);
+    uint n = min(u_extra.x, 64u);
     float best_t = 1e9f;
     float3 hit_col = float3(0.0f, 0.0f, 0.0f);
     float3 hit_n = float3(0.0f, 1.0f, 0.0f);
@@ -1943,11 +2027,28 @@ SkyMRT PS_Scene_HDR(SceneOut i)
         N = normalize(N + float3(tn.x, tn.y, 0.0f) * 0.14f);
     }
 
+    // Active rotating sampling of streamed 4K/2K/1K PBR textures so the driver keeps chunks truly resident in VRAM
+    if (u_heavy.x > 0u)
+    {
+        uint s_slot = (uint(i.material.w * 7.0f + 0.5f) + uint(abs(i.world_pos.x + i.world_pos.z) * 0.25f) + u_extra.z) & 7u;
+        float4 st_alb = SampleStreamedTile(s_slot, i.uv * 0.5f);
+        float4 st_nrm = SampleStreamedTile((s_slot + 4u) & 7u, i.uv);
+        albedo *= lerp(float3(1.0f, 1.0f, 1.0f), st_alb.rgb * 1.15f, 0.28f);
+        float3 st_t = st_nrm.xyz * 2.0f - 1.0f;
+        N = normalize(N + float3(st_t.x, st_t.y, 0.0f) * 0.08f);
+        rough = clamp(rough * lerp(0.88f, 1.12f, st_nrm.a), 0.08f, 0.96f);
+    }
+
     float3 lin_albedo = pow(max(albedo, 0.001f), 2.1f);
     float shadow = SampleShadowMode(i.world_pos, N, sun_dir, u_fx.x);
     if (u_fx.y >= 1u)
     {
         float rt_sh = TraceRtShadow(i.world_pos + N * 0.03f, sun_dir);
+        if (u_heavy.y >= 2u)
+        {
+            float3 sun_jit = normalize(sun_dir + float3(0.035f, 0.02f, -0.035f));
+            rt_sh = (rt_sh + TraceRtShadow(i.world_pos + N * 0.03f, sun_jit)) * 0.5f;
+        }
         shadow = min(shadow, rt_sh);
     }
 
@@ -1978,6 +2079,11 @@ SkyMRT PS_Scene_HDR(SceneOut i)
     float3 env_col = (u_fx.y >= 2u && (metal > 0.15f || rough < 0.52f))
         ? TraceRtReflection(i.world_pos + N * 0.03f, R, sun_dir)
         : EvalSkyLinear(R, sun_dir);
+    if (u_heavy.y >= 2u && u_fx.y >= 2u && (metal > 0.15f || rough < 0.52f))
+    {
+        float3 R2 = normalize(R + N * 0.04f);
+        env_col = (env_col + TraceRtReflection(i.world_pos + N * 0.03f, R2, sun_dir)) * 0.5f;
+    }
     float3 env_spec = env_col * f0 * (1.0f - rough * 0.72f);
     float3 ambient = sky_amb * lin_albedo * (1.0f - metal * 0.55f) * 0.62f + env_spec * 0.55f;
 
@@ -2043,9 +2149,11 @@ float4 PS_PostFX(QuadOut i) : SV_TARGET
         float3 R = reflect(-V, N);
         float3 refl_col = float3(0.0f, 0.0f, 0.0f);
         float refl_hit = 0.0f;
-        for (int s = 1; s <= 10; s++)
+        int ssr_steps = (u_heavy.y >= 2u) ? 28 : ((u_heavy.w != 0u) ? 18 : 10);
+        float ssr_stride = (u_heavy.y >= 2u) ? 0.14f : ((u_heavy.w != 0u) ? 0.20f : 0.32f);
+        for (int s = 1; s <= ssr_steps; s++)
         {
-            float3 sp = wp + R * (float(s) * 0.32f);
+            float3 sp = wp + R * (float(s) * ssr_stride);
             float4 sc = mul(float4(sp, 1.0f), u_view_proj);
             if (sc.w <= 0.05f) break;
             float3 sndc = sc.xyz / sc.w;
@@ -2080,10 +2188,10 @@ float4 PS_PostFX(QuadOut i) : SV_TARGET
         float phase = 0.25f + 0.85f * pow(saturate(cos_theta), 4.0f);
 
         float shaft = 0.0f;
-        const int STEPS = 14;
-        for (int st = 0; st < STEPS; st++)
+        int fog_steps = (u_heavy.y >= 2u) ? 36 : ((u_heavy.w != 0u) ? 24 : 14);
+        for (int st = 0; st < fog_steps; st++)
         {
-            float t = ((float(st) + 0.5f) / float(STEPS)) * max_d;
+            float t = ((float(st) + 0.5f) / float(fog_steps)) * max_d;
             float3 p = u_cam_pos.xyz + rd * t;
             float4 lclip = mul(float4(p, 1.0f), u_light_vp);
             float3 lndc = lclip.xyz / max(lclip.w, 1e-4f);
@@ -2097,7 +2205,7 @@ float4 PS_PostFX(QuadOut i) : SV_TARGET
             shaft += lit;
         }
         float fog_amt = saturate((max_d / 26.0f) * 0.22f);
-        hdr += float3(1.0f, 0.80f, 0.52f) * (shaft / float(STEPS)) * phase * fog_amt;
+        hdr += float3(1.0f, 0.80f, 0.52f) * (shaft / float(fog_steps)) * phase * fog_amt;
     }
 
     return float4(hdr, 1.0f);
@@ -2226,6 +2334,33 @@ float4 PS_UpscaleEasuRcas(QuadOut i) : SV_TARGET
 float4 PS_HudOverlay(QuadOut i) : SV_TARGET
 {
     return tex_slot0.SampleLevel(samp_linear, i.uv, 0.0f);
+}
+"#;
+
+/// Compute shader generating `D3D12_DRAW_INDEXED_ARGUMENTS` + command count in a UAV buffer for Suite 9.
+pub const COMPUTE_INDIRECT_GEN_HLSL: &str = r#"
+cbuffer GenCB : register(b0)
+{
+    uint4 u_gen_params; // x=index_count, y=instance_count, z=draw_count, w=base_index
+};
+
+RWStructuredBuffer<uint> out_args : register(u0);
+
+[numthreads(1, 1, 1)]
+void CS_GenIndirectArgs(uint3 tid : SV_DispatchThreadID)
+{
+    uint draws = min(u_gen_params.z, 8u);
+    for (uint i = 0u; i < draws; i++)
+    {
+        uint base = i * 5u;
+        out_args[base + 0u] = u_gen_params.x;
+        out_args[base + 1u] = u_gen_params.y;
+        out_args[base + 2u] = u_gen_params.w;
+        out_args[base + 3u] = 0u;
+        out_args[base + 4u] = i * u_gen_params.y;
+    }
+    // Store dynamic command count at word offset 40 (byte offset 160)
+    out_args[40u] = draws;
 }
 "#;
 

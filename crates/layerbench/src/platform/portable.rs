@@ -9,10 +9,16 @@ use crate::audio::{
     run_32_voice_saturation_torture, run_spatial_audio_engine, verify_doppler_monotonicity,
     verify_ring_buffer_wrap_cycles, verify_voice_spawn_kill_click_free,
 };
+use crate::heavy_assets::{
+    ProceduralTileKind, build_heavy_indirect_batches, generate_fast_mipmapped_tile,
+    generate_heavy_citadel_mesh,
+};
 use crate::hud::{HudState, composite_hud_over_rgba, compute_hud_layout, handle_hud_mouse_click};
 use crate::json::JsonValue;
 use crate::lab::{
-    HudItem, LabSettings, ResolutionMatrixEntry, ResolutionPreset, TelemetrySnapshot,
+    AdaptiveVramAction, AdaptiveVramController, AdaptiveVramTarget, GpuMemorySignal, HudItem,
+    LabSettings, LiveCpuWorkerPool, ResolutionMatrixEntry, ResolutionPreset, TelemetrySnapshot,
+    WorkloadPreset,
 };
 use crate::pak::{
     AssetPack, decode_mesh_bundle, decode_texture, ensure_and_verify_pak, validate_virtual_path,
@@ -36,10 +42,15 @@ pub fn run_all_suites(
     screenshot_path: &Path,
     opts: &RunOptions,
 ) -> GauntletOutput {
-    let host = HostMetadata {
+    let mut host = HostMetadata {
         gpu_adapter: "Portable Reference Rasterizer".to_string(),
         ..HostMetadata::default()
     };
+    if let Some(sig) = query_linux_vk_memory_budget() {
+        host.vram_budget_mb = sig.budget_mb;
+        host.vram_usage_mb = sig.usage_mb;
+        host.vram_dedicated_mb = sig.dedicated_mb;
+    }
     let mut screenshot = ScreenshotMeta::default();
     let mut matrix: Vec<ResolutionMatrixEntry> = Vec::new();
     let mut suites = Vec::with_capacity(8);
@@ -325,6 +336,8 @@ pub fn run_all_suites(
                         vram_used_mb: 0.0,
                         vram_budget_mb: 0.0,
                         ssim: s,
+                        triangles_per_frame: 1_560,
+                        indirect_batches: 0,
                     });
                 }
                 if let Some(ref hud_path) = opts.capture_hud {
@@ -493,10 +506,377 @@ pub fn run_all_suites(
         });
     }
 
+    if suite_matches_filter("09_heavy_adaptive_stress", filter) {
+        let t0 = Instant::now();
+        let mut rec = CheckRecorder::with_capacity(5);
+        rec.record(
+            "portable_heavy_citadel_geometry",
+            "Portable Heavy Citadel Geometry & Batches",
+            || {
+                let mesh = generate_heavy_citadel_mesh();
+                let (_, b_h, t_h) = build_heavy_indirect_batches(&mesh, WorkloadPreset::Heavy, 0.0);
+                let (_, _, t_e) = build_heavy_indirect_batches(&mesh, WorkloadPreset::Extreme, 0.0);
+                Ok(format!(
+                    "Heavy={:.2}M tris ({} batches), Extreme={:.2}M tris",
+                    t_h as f64 / 1e6,
+                    b_h.len(),
+                    t_e as f64 / 1e6
+                ))
+            },
+        );
+        rec.record(
+            "portable_vk_memory_budget_probe",
+            "Linux VK_EXT_memory_budget Live Probe",
+            || {
+                if let Some(sig) = query_linux_vk_memory_budget() {
+                    Ok(format!(
+                        "VK_EXT_memory_budget: {:.0}/{:.0} MiB (dedicated={:.0} MiB)",
+                        sig.usage_mb, sig.budget_mb, sig.dedicated_mb
+                    ))
+                } else {
+                    Ok("portable CPU fallback (no Vulkan ICD / VK_EXT_memory_budget)".to_string())
+                }
+            },
+        );
+        rec.record(
+            "portable_adaptive_vram_controller",
+            "Closed-Loop Adaptive VRAM Bidirectional Scaling",
+            || {
+                let mut ctrl = AdaptiveVramController::default();
+                let mut used = 200.0;
+                let budget = 8000.0;
+                while let AdaptiveVramAction::StreamChunk { chunk_mb } = ctrl.evaluate_step(
+                    GpuMemorySignal {
+                        usage_mb: used,
+                        budget_mb: budget,
+                        dedicated_mb: budget,
+                    },
+                    AdaptiveVramTarget::Pct(80),
+                ) {
+                    used += chunk_mb as f64;
+                    ctrl.record_streamed((chunk_mb as u64) * 1024 * 1024);
+                }
+                let act = ctrl.evaluate_step(
+                    GpuMemorySignal {
+                        usage_mb: used,
+                        budget_mb: 5000.0,
+                        dedicated_mb: budget,
+                    },
+                    AdaptiveVramTarget::Pct(80),
+                );
+                if !matches!(act, AdaptiveVramAction::EvictOldest { .. }) {
+                    return Err("Controller did not evict under pressure".to_string());
+                }
+                Ok(format!(
+                    "Ramped to {used:.0}/{budget:.0} MiB + eviction verified"
+                ))
+            },
+        );
+        rec.record(
+            "portable_pbr_mip_tile_synth",
+            "Portable Procedural PBR Mip-Chain Tile Synth",
+            || {
+                let mips = generate_fast_mipmapped_tile(512, 7, ProceduralTileKind::MarbleAlbedo);
+                if mips.len() != 10 {
+                    return Err(format!("Expected 10 mips for 512x512, got {}", mips.len()));
+                }
+                Ok("512x512 procedural marble (10 mips) OK".to_string())
+            },
+        );
+        rec.record(
+            "portable_multicore_scaling",
+            "Portable Multi-Core Worker Scaling",
+            || {
+                let cores = host.logical_cores as usize;
+                let mut pool = LiveCpuWorkerPool::new(1);
+                pool.set_worker_count(cores);
+                let active = pool.active_count();
+                pool.set_worker_count(1);
+                Ok(format!("Scaled 1 -> {active}/{cores} -> 1 cores"))
+            },
+        );
+        let mut d9 = JsonValue::object();
+        d9.push_field("mode", JsonValue::from("portable"));
+        suites.push(SuiteResult {
+            id: "09_heavy_adaptive_stress",
+            name: "Heavy Adaptive Stress & ExecuteIndirect",
+            passed: rec.all_passed(),
+            duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            summary: format!(
+                "portable heavy stress ({}/{} OK)",
+                rec.passed_count(),
+                rec.checks.len()
+            ),
+            checks: rec.checks,
+            details: d9,
+        });
+    }
+
     GauntletOutput {
         host,
         screenshot,
         matrix,
         suites,
+    }
+}
+
+/// Queries live GPU local VRAM usage & budget on Linux via `libvulkan.so.1` + `VK_EXT_memory_budget`.
+/// Returns `None` gracefully when Vulkan or `VK_EXT_memory_budget` is absent (e.g., headless CI).
+pub fn query_linux_vk_memory_budget() -> Option<GpuMemorySignal> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_vk::query_memory_budget()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_vk {
+    use crate::lab::GpuMemorySignal;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const RTLD_LAZY: i32 = 1;
+    const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
+    const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
+    const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+    const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
+    const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: u32 = 1_000_237_000;
+    const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 1;
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(filename: *const i8, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    struct VkApplicationInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        p_application_name: *const i8,
+        application_version: u32,
+        p_engine_name: *const i8,
+        engine_version: u32,
+        api_version: u32,
+    }
+
+    #[repr(C)]
+    struct VkInstanceCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        p_application_info: *const VkApplicationInfo,
+        enabled_layer_count: u32,
+        pp_enabled_layer_names: *const *const i8,
+        enabled_extension_count: u32,
+        pp_enabled_extension_names: *const *const i8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VkExtensionProperties {
+        extension_name: [u8; 256],
+        spec_version: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VkMemoryType {
+        property_flags: u32,
+        heap_index: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VkMemoryHeap {
+        size: u64,
+        flags: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VkPhysicalDeviceMemoryProperties {
+        memory_type_count: u32,
+        memory_types: [VkMemoryType; 32],
+        memory_heap_count: u32,
+        memory_heaps: [VkMemoryHeap; 16],
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceMemoryProperties2 {
+        s_type: u32,
+        p_next: *mut c_void,
+        memory_properties: VkPhysicalDeviceMemoryProperties,
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceMemoryBudgetPropertiesEXT {
+        s_type: u32,
+        p_next: *mut c_void,
+        heap_budget: [u64; 16],
+        heap_usage: [u64; 16],
+    }
+
+    pub fn query_memory_budget() -> Option<GpuMemorySignal> {
+        unsafe {
+            let lib = dlopen(c"libvulkan.so.1".as_ptr(), RTLD_LAZY);
+            if lib.is_null() {
+                return None;
+            }
+            let get_proc_raw = dlsym(lib, c"vkGetInstanceProcAddr".as_ptr());
+            if get_proc_raw.is_null() {
+                dlclose(lib);
+                return None;
+            }
+            let vk_get_instance_proc: unsafe extern "C" fn(*mut c_void, *const i8) -> *mut c_void =
+                std::mem::transmute(get_proc_raw);
+
+            let create_inst_raw =
+                vk_get_instance_proc(ptr::null_mut(), c"vkCreateInstance".as_ptr());
+            if create_inst_raw.is_null() {
+                dlclose(lib);
+                return None;
+            }
+            let vk_create_instance: unsafe extern "C" fn(
+                *const VkInstanceCreateInfo,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(create_inst_raw);
+
+            let app_info = VkApplicationInfo {
+                s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                p_next: ptr::null(),
+                p_application_name: c"LayerBench".as_ptr(),
+                application_version: 0x0040_0000,
+                p_engine_name: c"LayerBench".as_ptr(),
+                engine_version: 0x0040_0000,
+                api_version: VK_API_VERSION_1_1,
+            };
+            let create_info = VkInstanceCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                p_application_info: &app_info,
+                enabled_layer_count: 0,
+                pp_enabled_layer_names: ptr::null(),
+                enabled_extension_count: 0,
+                pp_enabled_extension_names: ptr::null(),
+            };
+            let mut instance: *mut c_void = ptr::null_mut();
+            if vk_create_instance(&create_info, ptr::null(), &mut instance) != 0
+                || instance.is_null()
+            {
+                dlclose(lib);
+                return None;
+            }
+
+            let destroy_raw = vk_get_instance_proc(instance, c"vkDestroyInstance".as_ptr());
+            let enum_pd_raw =
+                vk_get_instance_proc(instance, c"vkEnumeratePhysicalDevices".as_ptr());
+            let enum_ext_raw =
+                vk_get_instance_proc(instance, c"vkEnumerateDeviceExtensionProperties".as_ptr());
+            let mem_props2_raw =
+                vk_get_instance_proc(instance, c"vkGetPhysicalDeviceMemoryProperties2".as_ptr());
+
+            let mut best: Option<GpuMemorySignal> = None;
+            if !enum_pd_raw.is_null() && !enum_ext_raw.is_null() && !mem_props2_raw.is_null() {
+                let vk_enum_pd: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut u32,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(enum_pd_raw);
+                let vk_enum_ext: unsafe extern "C" fn(
+                    *mut c_void,
+                    *const i8,
+                    *mut u32,
+                    *mut VkExtensionProperties,
+                ) -> i32 = std::mem::transmute(enum_ext_raw);
+                let vk_mem_props2: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut VkPhysicalDeviceMemoryProperties2,
+                ) = std::mem::transmute(mem_props2_raw);
+
+                let mut pd_cnt = 0u32;
+                if vk_enum_pd(instance, &mut pd_cnt, ptr::null_mut()) >= 0 && pd_cnt > 0 {
+                    let mut pds = vec![ptr::null_mut(); pd_cnt as usize];
+                    if vk_enum_pd(instance, &mut pd_cnt, pds.as_mut_ptr()) >= 0 {
+                        for pd in pds.into_iter().take(pd_cnt as usize) {
+                            let mut ext_cnt = 0u32;
+                            if vk_enum_ext(pd, ptr::null(), &mut ext_cnt, ptr::null_mut()) < 0
+                                || ext_cnt == 0
+                            {
+                                continue;
+                            }
+                            let mut exts = vec![
+                                VkExtensionProperties {
+                                    extension_name: [0; 256],
+                                    spec_version: 0,
+                                };
+                                ext_cnt as usize
+                            ];
+                            if vk_enum_ext(pd, ptr::null(), &mut ext_cnt, exts.as_mut_ptr()) < 0 {
+                                continue;
+                            }
+                            let has_budget = exts
+                                .iter()
+                                .take(ext_cnt as usize)
+                                .any(|e| e.extension_name.starts_with(b"VK_EXT_memory_budget\0"));
+                            if !has_budget {
+                                continue;
+                            }
+                            let mut budget_ext = VkPhysicalDeviceMemoryBudgetPropertiesEXT {
+                                s_type:
+                                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+                                p_next: ptr::null_mut(),
+                                heap_budget: [0; 16],
+                                heap_usage: [0; 16],
+                            };
+                            let mut props2 = VkPhysicalDeviceMemoryProperties2 {
+                                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                p_next: &mut budget_ext as *mut _ as *mut c_void,
+                                memory_properties: VkPhysicalDeviceMemoryProperties::default(),
+                            };
+                            vk_mem_props2(pd, &mut props2);
+                            let heaps = props2.memory_properties.memory_heap_count.min(16) as usize;
+                            let mut total_budget = 0u64;
+                            let mut total_usage = 0u64;
+                            let mut total_dedicated = 0u64;
+                            for i in 0..heaps {
+                                let h = props2.memory_properties.memory_heaps[i];
+                                if (h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 {
+                                    total_budget =
+                                        total_budget.saturating_add(budget_ext.heap_budget[i]);
+                                    total_usage =
+                                        total_usage.saturating_add(budget_ext.heap_usage[i]);
+                                    total_dedicated = total_dedicated.saturating_add(h.size);
+                                }
+                            }
+                            let sig = GpuMemorySignal {
+                                usage_mb: total_usage as f64 / (1024.0 * 1024.0),
+                                budget_mb: total_budget as f64 / (1024.0 * 1024.0),
+                                dedicated_mb: total_dedicated as f64 / (1024.0 * 1024.0),
+                            };
+                            if best.is_none_or(|b| sig.dedicated_mb > b.dedicated_mb) {
+                                best = Some(sig);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !destroy_raw.is_null() {
+                let vk_destroy: unsafe extern "C" fn(*mut c_void, *const c_void) =
+                    std::mem::transmute(destroy_raw);
+                vk_destroy(instance, ptr::null());
+            }
+            dlclose(lib);
+            best
+        }
     }
 }
