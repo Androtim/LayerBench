@@ -666,20 +666,13 @@ pub fn generate_fast_mipmapped_tile(
                         px[3] = 255;
                     }
                     ProceduralTileKind::CheckerStoneAlbedo => {
-                        let bx = ((x >> (7 + shift)) + (y >> (7 + shift))) & 1;
-                        let edge = (x & ((128 << shift) - 1)) < (4 << shift)
-                            || (y & ((128 << shift) - 1)) < (4 << shift);
-                        let base = if edge {
-                            118
-                        } else if bx == 0 {
-                            208
-                        } else {
-                            152
-                        };
-                        let wave = lut[(x_scaled * 3 + y_scaled) & 1023] >> 4;
-                        px[0] = (base + wave + grain).clamp(24, 250) as u8;
-                        px[1] = (base - 14 + wave + grain).clamp(20, 240) as u8;
-                        px[2] = (base - 32 + (wave >> 1) + grain).clamp(16, 224) as u8;
+                        // Subtle warm travertine stone grain (no harsh checkerboard grid on capitals/arches)
+                        let vein_x = lut[(x_scaled * 2 + y_scaled) & 1023];
+                        let vein_y = lut[(y_scaled * 3 + (x_scaled >> 1)) & 1023];
+                        let base = 204 + ((vein_x + (vein_y >> 1)) >> 5) + (grain >> 1);
+                        px[0] = (base + 10).clamp(40, 248) as u8;
+                        px[1] = (base - 4).clamp(36, 240) as u8;
+                        px[2] = (base - 22).clamp(28, 228) as u8;
                         px[3] = 255;
                     }
                     ProceduralTileKind::TangentNormal => {

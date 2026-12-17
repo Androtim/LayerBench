@@ -2632,12 +2632,35 @@ impl D3d12LabRenderer {
             ptr: heap_cpu_start(&self.srv_heap).ptr + (slot as usize) * (self.srv_inc as usize),
         };
         if self.streamed_chunks.is_empty() {
-            let fallback_tex = [&self._tex_ca, &self._tex_cn, &self._tex_ba, &self._tex_bn];
             let tex_srv = D3D12_SHADER_RESOURCE_VIEW_DESC::tex2d(DXGI_FORMAT_R8G8B8A8_UNORM, 1);
-            for k in 0..8usize {
+            for k in 0..3usize {
                 device_create_srv(
                     &self.device,
-                    fallback_tex[k & 3],
+                    if k & 1 == 0 {
+                        &self._tex_ca
+                    } else {
+                        &self._tex_ba
+                    },
+                    &tex_srv,
+                    srv_at(block_slot + k as u32),
+                );
+            }
+            for k in 3..6usize {
+                device_create_srv(
+                    &self.device,
+                    if k & 1 == 0 {
+                        &self._tex_cn
+                    } else {
+                        &self._tex_bn
+                    },
+                    &tex_srv,
+                    srv_at(block_slot + k as u32),
+                );
+            }
+            for k in 6..8usize {
+                device_create_srv(
+                    &self.device,
+                    &self._tex_ca,
                     &tex_srv,
                     srv_at(block_slot + k as u32),
                 );
@@ -2652,13 +2675,18 @@ impl D3d12LabRenderer {
         }
 
         let n = self.streamed_chunks.len();
-        let base = (self.frame_index as usize * 3) % n;
+        let base = (self.frame_index as usize) % n;
+        // Bind by channel role (0..3 albedo, 3..6 normal, 6..8 roughness) while rotating across all resident chunks
         for k in 0..8usize {
-            let chunk = &self.streamed_chunks[(base + k) % n];
-            let (tex_ref, mips) = match (k + self.frame_index as usize) % 3 {
-                0 => (&chunk.tex_albedo, 11u32),
-                1 => (&chunk.tex_normal, 11u32),
-                _ => (&chunk.tex_rough, 10u32),
+            let (tex_ref, mips) = if k < 3 {
+                (&self.streamed_chunks[(base + k) % n].tex_albedo, 11u32)
+            } else if k < 6 {
+                (
+                    &self.streamed_chunks[(base + (k - 3)) % n].tex_normal,
+                    11u32,
+                )
+            } else {
+                (&self.streamed_chunks[(base + (k - 6)) % n].tex_rough, 10u32)
             };
             device_create_srv(
                 &self.device,
@@ -3875,16 +3903,24 @@ pub fn verify_rt_shadows_reflections_live(pak: &AssetPack) -> Result<String, Str
     }
 }
 
-/// Renders a 1920x1080 live-style scene frame with the pure-std Stress-Lab HUD composited and optionally writes `--capture-hud`.
+/// Renders a live-style scene frame (`1920x1080` by default, or `settings.resolution` when `--capture-hud` is set)
+/// with the pure-std Stress-Lab HUD composited and optionally writes `--capture-hud`.
 pub fn render_and_capture_hud_1080p(
     pak: &AssetPack,
     settings: &LabSettings,
     telemetry: &TelemetrySnapshot,
     out_path: Option<&Path>,
 ) -> Result<String, String> {
-    let mut r = D3d12LabRenderer::new_offscreen(pak, 1920, 1080)?;
+    let (hud_w, hud_h) = if out_path.is_some() {
+        settings.resolution.dimensions()
+    } else {
+        (1920, 1080)
+    };
+    let mut r = D3d12LabRenderer::new_offscreen(pak, hud_w, hud_h)?;
     let mut eff = settings.clone();
-    eff.resolution = ResolutionPreset::Res1080p;
+    if out_path.is_none() {
+        eff.resolution = ResolutionPreset::Res1080p;
+    }
     eff.rt_supported = r.rt_supported();
     eff.rt_tier = r.rt_tier();
     eff.point_lights = eff.point_lights.max(8);
@@ -3920,20 +3956,20 @@ pub fn render_and_capture_hud_1080p(
     }
 
     let hud_state = HudState::default();
-    let (hud_overlay, layout) = render_hud_overlay_rgba(1920, 1080, &hud_state, &eff, &tele);
+    let (hud_overlay, layout) = render_hud_overlay_rgba(hud_w, hud_h, &hud_state, &eff, &tele);
 
     let mut frame_with_hud = r
         .render_offscreen_frame(&CameraParams::default(), &eff, Some(&hud_overlay), true)?
         .ok_or_else(|| "HUD capture readback missing".to_string())?;
 
     // Verify composited region differs cleanly and matches pure-Rust overlay bounds
-    if frame_with_hud.len() != 1920 * 1080 * 4 {
-        return Err("Unexpected 1080p HUD frame buffer size".to_string());
+    if frame_with_hud.len() != (hud_w as usize) * (hud_h as usize) * 4 {
+        return Err("Unexpected HUD frame buffer size".to_string());
     }
     // Also sanity-check pure CPU composite helper on a tiny region check
-    let mut probe = vec![10u8; 1920 * 1080 * 4];
-    let _ = composite_hud_over_rgba(1920, 1080, &mut probe, &hud_state, &eff, &tele);
-    let p_idx = ((layout.panel_rect.y + 8) * 1920 + layout.panel_rect.x + 8) as usize * 4;
+    let mut probe = vec![10u8; (hud_w as usize) * (hud_h as usize) * 4];
+    let _ = composite_hud_over_rgba(hud_w, hud_h, &mut probe, &hud_state, &eff, &tele);
+    let p_idx = ((layout.panel_rect.y + 8) * hud_w as i32 + layout.panel_rect.x + 8) as usize * 4;
     if probe[p_idx] == 10 {
         return Err("CPU HUD composite failed to draw header".to_string());
     }
@@ -3944,7 +3980,7 @@ pub fn render_and_capture_hud_1080p(
     }
 
     if let Some(path) = out_path {
-        let png = encode_rgba8(1920, 1080, &frame_with_hud);
+        let png = encode_rgba8(hud_w, hud_h, &frame_with_hud);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -3952,7 +3988,7 @@ pub fn render_and_capture_hud_1080p(
         }
         fs::write(path, &png).map_err(|e| format!("Write HUD capture failed: {e}"))?;
         return Ok(format!(
-            "1920x1080 HUD+Lab saved ({} KiB, sha256={})",
+            "{hud_w}x{hud_h} HUD+Lab saved ({} KiB, sha256={})",
             png.len() / 1024,
             &digest_hex(&png)[..16]
         ));

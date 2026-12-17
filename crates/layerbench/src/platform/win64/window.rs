@@ -1246,6 +1246,7 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
                         }
                         PendingKeyEvent::MoveSel(d) if hud.visible => {
                             hud.move_selection(d);
+                            hud.ensure_selected_visible(hud_layout.visible_rows);
                         }
                         PendingKeyEvent::StepSel(d) if hud.visible => {
                             let item = HudItem::from_index(hud.selected_idx);
@@ -1308,7 +1309,20 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
         last_my = my;
         let wheel = INTERACTIVE_WHEEL_DELTA.swap(0, Ordering::SeqCst);
         if wheel != 0 {
-            cam.distance = (cam.distance - (wheel as f32 / 120.0) * 0.75).clamp(3.5, 20.0);
+            let hx = (mx * target_rw as i32) / cur_sw as i32;
+            let hy = (my * target_rh as i32) / cur_sh as i32;
+            if hud.visible
+                && hud_layout.visible_rows < HudItem::COUNT
+                && hud_layout.panel_rect.contains(hx, hy)
+            {
+                let step = -(wheel / 120);
+                hud.scroll_by(
+                    if step == 0 { -wheel.signum() } else { step },
+                    hud_layout.visible_rows,
+                );
+            } else {
+                cam.distance = (cam.distance - (wheel as f32 / 120.0) * 0.75).clamp(3.5, 20.0);
+            }
         }
 
         // XInput slot 0: thumbsticks/triggers for camera, D-Pad/A/B for HUD
@@ -1325,9 +1339,11 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
                 if hud.visible {
                     if (pressed & XINPUT_GAMEPAD_DPAD_UP) != 0 {
                         hud.move_selection(-1);
+                        hud.ensure_selected_visible(hud_layout.visible_rows);
                     }
                     if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) != 0 {
                         hud.move_selection(1);
+                        hud.ensure_selected_visible(hud_layout.visible_rows);
                     }
                     if (pressed & XINPUT_GAMEPAD_DPAD_LEFT) != 0 {
                         let act =

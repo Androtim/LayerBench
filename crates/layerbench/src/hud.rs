@@ -238,9 +238,17 @@ pub struct HudLayout {
     pub height: u32,
     pub scale: i32,
     pub panel_rect: HudRect,
+    pub header_rect: HudRect,
+    pub viewport_rect: HudRect,
+    pub footer_rect: HudRect,
     pub telemetry_rect: HudRect,
     pub hide_button_rect: HudRect,
     pub mini_toggle_rect: HudRect,
+    pub row_h: i32,
+    pub visible_rows: usize,
+    pub scroll_offset: usize,
+    pub can_scroll_up: bool,
+    pub can_scroll_down: bool,
     pub rows: Vec<HudRowLayout>,
 }
 
@@ -250,6 +258,7 @@ pub struct HudState {
     pub visible: bool,
     pub selected_idx: usize,
     pub hovered_idx: Option<usize>,
+    pub scroll_offset: usize,
     pub dirty: bool,
 }
 
@@ -259,6 +268,7 @@ impl Default for HudState {
             visible: true,
             selected_idx: 0,
             hovered_idx: None,
+            scroll_offset: 0,
             dirty: true,
         }
     }
@@ -277,47 +287,149 @@ impl HudState {
             }
         }
     }
+
+    /// Adjusts `scroll_offset` so `selected_idx` stays inside the visible row window.
+    pub fn ensure_selected_visible(&mut self, visible_rows: usize) {
+        let vis = visible_rows.clamp(1, HudItem::COUNT);
+        let max_scroll = HudItem::COUNT.saturating_sub(vis);
+        if self.selected_idx < self.scroll_offset {
+            self.scroll_offset = self.selected_idx;
+        } else if self.selected_idx >= self.scroll_offset + vis {
+            self.scroll_offset = self.selected_idx + 1 - vis;
+        }
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
+    }
+
+    /// Scrolls the visible row window by `delta` rows, clamping within valid bounds.
+    pub fn scroll_by(&mut self, delta: i32, visible_rows: usize) {
+        let vis = visible_rows.clamp(1, HudItem::COUNT);
+        let max_scroll = HudItem::COUNT.saturating_sub(vis) as i32;
+        let next = (self.scroll_offset as i32 + delta).clamp(0, max_scroll) as usize;
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            self.dirty = true;
+        }
+    }
 }
 
 /// Computes responsive integer-scaled HUD layout rects without overlapping panels.
 pub fn compute_hud_layout(width: u32, height: u32) -> HudLayout {
+    compute_hud_layout_with_scroll(width, height, 0, None)
+}
+
+/// Computes responsive HUD layout with explicit scroll window and optional selected-row auto-follow.
+pub fn compute_hud_layout_with_scroll(
+    width: u32,
+    height: u32,
+    scroll_offset: usize,
+    selected_idx: Option<usize>,
+) -> HudLayout {
     let w = width.max(640) as i32;
     let h = height.max(480) as i32;
-    // Exact integer scaling: 1x at 720p/1080p, 2x at 1440p, 3x at 4K
-    let scale = if h >= 2000 {
+    // Exact integer scaling: 1x at <=1080p (or narrow viewports), 2x at 1440p, 3x at 4K
+    let scale = if h >= 2000 && w >= 2800 {
         3
-    } else if h >= 1350 {
+    } else if h >= 1350 && w >= 1900 {
         2
     } else {
         1
     };
 
-    let compact = h < 900 && scale == 1;
-    let margin = 16 * scale;
-    let header_h = if compact { 40 } else { 48 * scale };
-    let footer_h = if compact { 28 } else { 36 * scale };
-    let row_h = if compact { 24 } else { 34 * scale };
-    let panel_pad = if compact { 8 } else { 12 * scale };
-    let panel_w = if compact {
-        650
+    let compact = h < 900 * scale;
+    let margin = if h < 680 && scale == 1 { 8 } else { 16 * scale };
+    let header_h = if compact { 38 * scale } else { 48 * scale };
+    let footer_h = if compact { 28 * scale } else { 36 * scale };
+    let list_top_pad = 4 * scale;
+    let list_bot_pad = 4 * scale;
+    let border_pad = 2 * scale;
+    let min_row_h = 22 * scale;
+    let ideal_row_h = if compact && scale == 1 {
+        24
+    } else {
+        34 * scale
+    };
+
+    let max_panel_h = (h - margin * 2)
+        .max(header_h + footer_h + min_row_h + list_top_pad + list_bot_pad + border_pad);
+    let max_list_h = (max_panel_h - header_h - footer_h - list_top_pad - list_bot_pad - border_pad)
+        .max(min_row_h);
+
+    // Dynamically size row_h so all 23 rows fit cleanly across 720p, 1080p, 1440p, and 4K,
+    // and fall back to smooth scrolling/clipping on extra-short viewports.
+    let row_h = (max_list_h / (HudItem::COUNT as i32)).clamp(min_row_h, ideal_row_h);
+    let visible_rows = ((max_list_h / row_h) as usize).clamp(1, HudItem::COUNT);
+    let panel_h = (header_h
+        + footer_h
+        + list_top_pad
+        + list_bot_pad
+        + border_pad
+        + (visible_rows as i32) * row_h)
+        .min(h - margin * 2);
+
+    let max_scroll = HudItem::COUNT.saturating_sub(visible_rows);
+    let mut eff_scroll = scroll_offset.min(max_scroll);
+    if let Some(sel) = selected_idx {
+        let sel_clamped = sel.min(HudItem::COUNT - 1);
+        if sel_clamped < eff_scroll {
+            eff_scroll = sel_clamped;
+        } else if sel_clamped >= eff_scroll + visible_rows {
+            eff_scroll = sel_clamped + 1 - visible_rows;
+        }
+        eff_scroll = eff_scroll.min(max_scroll);
+    }
+    let can_scroll_up = eff_scroll > 0;
+    let can_scroll_down = eff_scroll + visible_rows < HudItem::COUNT;
+    let has_scrollbar = visible_rows < HudItem::COUNT;
+
+    let base_panel_w = if compact && scale == 1 {
+        684
     } else if scale == 1 {
         736
     } else {
-        660 * scale
-    }
-    .min(w - margin * 2);
+        696 * scale
+    };
+    let base_tele_w = if compact && scale == 1 {
+        442
+    } else {
+        498 * scale
+    };
+    let (panel_w, tele_w) = if w >= base_panel_w + base_tele_w + margin * 3 {
+        (base_panel_w, base_tele_w)
+    } else {
+        let avail = (w - margin * 3).max(400);
+        let tw = (avail * 38 / 100).clamp(240, base_tele_w);
+        let pw = (avail - tw).max(320);
+        (pw.min(w - margin * 2), tw)
+    };
 
-    let panel_h = (header_h + panel_pad + (HudItem::COUNT as i32) * row_h + footer_h + 6 * scale)
-        .min(h - margin * 2);
     let panel_rect = HudRect {
         x: margin,
         y: margin,
         w: panel_w,
         h: panel_h,
     };
+    let header_rect = HudRect {
+        x: panel_rect.x,
+        y: panel_rect.y,
+        w: panel_rect.w,
+        h: header_h,
+    };
+    let footer_rect = HudRect {
+        x: panel_rect.x + 2 * scale,
+        y: panel_rect.y + panel_rect.h - footer_h - 2 * scale,
+        w: panel_rect.w - 4 * scale,
+        h: footer_h,
+    };
+    let vp_y = panel_rect.y + header_h + list_top_pad;
+    let viewport_rect = HudRect {
+        x: panel_rect.x + 2 * scale,
+        y: vp_y,
+        w: panel_rect.w - 4 * scale,
+        h: (footer_rect.y - vp_y - list_bot_pad).max(row_h),
+    };
 
     let hide_w = 104 * scale;
-    let hide_h = 26 * scale;
+    let hide_h = (24 * scale).min(header_h - 8 * scale);
     let hide_button_rect = HudRect {
         x: panel_rect.x + panel_rect.w - hide_w - 12 * scale,
         y: panel_rect.y + (header_h - hide_h) / 2,
@@ -325,8 +437,12 @@ pub fn compute_hud_layout(width: u32, height: u32) -> HudLayout {
         h: hide_h,
     };
 
-    let tele_w = if compact { 442 } else { 498 * scale }.min(w - margin * 2);
-    let tele_h = if compact { 310 } else { 348 * scale };
+    let tele_h = if compact && scale == 1 {
+        310
+    } else {
+        348 * scale
+    }
+    .min(h - margin * 2);
     let telemetry_rect = HudRect {
         x: (w - tele_w - margin).max(panel_rect.x + panel_rect.w + margin),
         y: margin,
@@ -337,26 +453,32 @@ pub fn compute_hud_layout(width: u32, height: u32) -> HudLayout {
     let mini_toggle_rect = HudRect {
         x: margin,
         y: margin,
-        w: 224 * scale,
+        w: (224 * scale).min(w - margin * 2),
         h: 34 * scale,
     };
 
-    let mut rows = Vec::with_capacity(HudItem::COUNT);
-    let mut ry = panel_rect.y + header_h + panel_pad / 2;
-    let btn_w = 28 * scale;
+    let scrollbar_reserve = if has_scrollbar { 12 * scale } else { 0 };
+    let mut rows = Vec::with_capacity(visible_rows);
+    let mut ry = viewport_rect.y;
+    let btn_w = (28 * scale).min(panel_w / 14).max(18);
     let btn_h = (row_h - 4 * scale).max(16);
-    let right_pad = 12 * scale;
+    let right_pad = 12 * scale + scrollbar_reserve;
     let inc_x = panel_rect.x + panel_rect.w - right_pad - btn_w;
-    let val_w = if compact { 236 } else { 270 * scale };
+    let val_w = if compact && scale == 1 {
+        236
+    } else {
+        270 * scale
+    }
+    .min((panel_rect.w * 42) / 100);
     let dec_x = inc_x - val_w - btn_w;
 
-    for idx in 0..HudItem::COUNT {
+    for idx in eff_scroll..(eff_scroll + visible_rows).min(HudItem::COUNT) {
         let item = HudItem::from_index(idx);
         let row_rect = HudRect {
             x: panel_rect.x + 8 * scale,
             y: ry,
-            w: panel_rect.w - 16 * scale,
-            h: row_h - 2 * scale,
+            w: panel_rect.w - 16 * scale - scrollbar_reserve,
+            h: (row_h - 2 * scale).max(16),
         };
         let by = ry + (row_rect.h - btn_h) / 2;
         let (dec_rect, inc_rect, slider_rect) = if item == HudItem::RcasSharpness {
@@ -417,9 +539,17 @@ pub fn compute_hud_layout(width: u32, height: u32) -> HudLayout {
         height: height.max(480),
         scale,
         panel_rect,
+        header_rect,
+        viewport_rect,
+        footer_rect,
         telemetry_rect,
         hide_button_rect,
         mini_toggle_rect,
+        row_h,
+        visible_rows,
+        scroll_offset: eff_scroll,
+        can_scroll_up,
+        can_scroll_down,
         rows,
     }
 }
@@ -507,7 +637,8 @@ pub fn render_hud_overlay_rgba(
     settings: &LabSettings,
     telemetry: &TelemetrySnapshot,
 ) -> (Vec<u8>, HudLayout) {
-    let layout = compute_hud_layout(width, height);
+    let layout =
+        compute_hud_layout_with_scroll(width, height, hud.scroll_offset, Some(hud.selected_idx));
     let mut canvas = vec![0u8; (width as usize) * (height as usize) * 4];
     paint_hud_into_rgba(
         width,
@@ -531,7 +662,8 @@ pub fn composite_hud_over_rgba(
     settings: &LabSettings,
     telemetry: &TelemetrySnapshot,
 ) -> HudLayout {
-    let layout = compute_hud_layout(width, height);
+    let layout =
+        compute_hud_layout_with_scroll(width, height, hud.scroll_offset, Some(hud.selected_idx));
     paint_hud_into_rgba(
         width, height, scene_rgba, &layout, hud, settings, telemetry, true,
     );
@@ -576,10 +708,11 @@ fn paint_hud_into_rgba(
         h: h as i32,
         buf,
         blend_over_existing,
+        clip: None,
     };
     let sc = layout.scale;
 
-    // Always render the compact Telemetry Corner Widget (unless totally hidden? keep telemetry on top-right!)
+    // Always render the compact Telemetry Corner Widget on top-right
     paint_telemetry_widget(&mut ctx, layout, settings, tele);
 
     if !hud.visible {
@@ -600,13 +733,8 @@ fn paint_hud_into_rgba(
     ctx.fill_rect(pr, COL_CARD_BG);
     ctx.stroke_rect(pr, (2 * sc).max(1), COL_BORDER);
 
-    let header_h = if h < 900 && sc == 1 { 40 } else { 48 * sc };
-    let header_rect = HudRect {
-        x: pr.x,
-        y: pr.y,
-        w: pr.w,
-        h: header_h,
-    };
+    let header_rect = layout.header_rect;
+    let header_h = header_rect.h;
     ctx.fill_rect(header_rect, COL_HEADER_BG);
     ctx.fill_rect(
         HudRect {
@@ -619,13 +747,24 @@ fn paint_hud_into_rgba(
     );
 
     let title_y = pr.y + (header_h - 16 * sc) / 2;
-    ctx.draw_text(
-        pr.x + 14 * sc,
-        title_y,
-        sc,
-        "LAYERBENCH v0.4.0 | ADAPTIVE STRESS LAB",
-        COL_WHITE,
-    );
+    let title_txt = if layout.visible_rows < HudItem::COUNT {
+        let first = layout.scroll_offset + 1;
+        let last = (layout.scroll_offset + layout.visible_rows).min(HudItem::COUNT);
+        format!(
+            "LAYERBENCH v0.4.0 | STRESS LAB ({first}-{last}/{})",
+            HudItem::COUNT
+        )
+    } else {
+        "LAYERBENCH v0.4.0 | ADAPTIVE STRESS LAB".to_string()
+    };
+    ctx.clip = Some(HudRect {
+        x: header_rect.x,
+        y: header_rect.y,
+        w: (layout.hide_button_rect.x - header_rect.x - 6 * sc).max(40),
+        h: header_rect.h,
+    });
+    ctx.draw_text(pr.x + 14 * sc, title_y, sc, &title_txt, COL_WHITE);
+    ctx.clip = None;
 
     // Hide button
     let hb = layout.hide_button_rect;
@@ -639,7 +778,8 @@ fn paint_hud_into_rgba(
         COL_WHITE,
     );
 
-    // Render all 21 Stress-Lab rows
+    // Clip all row drawing strictly to the dedicated scroll viewport above the footer
+    ctx.clip = Some(layout.viewport_rect);
     for row in &layout.rows {
         let item = HudItem::from_index(row.item);
         let is_selected = hud.selected_idx == row.item && item.is_editable();
@@ -776,20 +916,59 @@ fn paint_hud_into_rgba(
         }
     }
 
-    // Footer controls legend
-    let foot_h = if h < 900 && sc == 1 { 28 } else { 36 * sc };
-    let foot_rect = HudRect {
-        x: pr.x + 2 * sc,
-        y: pr.y + pr.h - foot_h - 2 * sc,
-        w: pr.w - 4 * sc,
-        h: foot_h,
-    };
+    // Crisp scrollbar indicator when viewport is clipped/scrolled
+    if layout.visible_rows < HudItem::COUNT {
+        let vp = layout.viewport_rect;
+        let track = HudRect {
+            x: vp.x + vp.w - 10 * sc,
+            y: vp.y + 2 * sc,
+            w: 6 * sc,
+            h: (vp.h - 4 * sc).max(16),
+        };
+        ctx.fill_rect(track, COL_GRAPH_BG);
+        let thumb_h = ((track.h * layout.visible_rows as i32) / HudItem::COUNT as i32)
+            .max(18 * sc)
+            .min(track.h);
+        let max_scroll = HudItem::COUNT.saturating_sub(layout.visible_rows).max(1);
+        let thumb_y =
+            track.y + ((track.h - thumb_h) * layout.scroll_offset as i32) / max_scroll as i32;
+        ctx.fill_rect(
+            HudRect {
+                x: track.x,
+                y: thumb_y,
+                w: track.w,
+                h: thumb_h,
+            },
+            COL_ACCENT_GOLD,
+        );
+    }
+    ctx.clip = None;
+
+    // Reserved non-overlapping footer controls legend
+    let foot_rect = layout.footer_rect;
     ctx.fill_rect(foot_rect, [234, 227, 213, 245]);
+    ctx.fill_rect(
+        HudRect {
+            x: foot_rect.x,
+            y: foot_rect.y,
+            w: foot_rect.w,
+            h: sc,
+        },
+        COL_BTN_BORDER,
+    );
+    let full_footer = "1-4:Res Up/Dn/Lt/Rt/Ent:Edit WASD+QE:Cam Space:Pause R:Burst Esc:Quit";
+    let short_footer = "1-4:Res Arrows/Ent:Edit WASD:Cam Space:Pause R:Burst Esc:Quit";
+    let foot_txt = if (full_footer.len() as i32) * 9 * sc + 20 * sc <= foot_rect.w {
+        full_footer
+    } else {
+        short_footer
+    };
+    ctx.clip = Some(foot_rect);
     ctx.draw_text(
         foot_rect.x + 12 * sc,
         foot_rect.y + (foot_rect.h - 16 * sc) / 2,
         sc,
-        "1-4:Res Up/Dn/Lt/Rt/Ent:Edit WASD+QE:Cam Space:Pause R:Burst Esc:Quit",
+        foot_txt,
         COL_INK_MUTED,
     );
 }
@@ -1051,6 +1230,7 @@ struct DrawCtx<'a> {
     h: i32,
     buf: &'a mut [u8],
     blend_over_existing: bool,
+    clip: Option<HudRect>,
 }
 
 impl<'a> DrawCtx<'a> {
@@ -1077,10 +1257,19 @@ impl<'a> DrawCtx<'a> {
         if r.w <= 0 || r.h <= 0 {
             return;
         }
-        let x0 = r.x.max(0);
-        let y0 = r.y.max(0);
-        let x1 = (r.x + r.w).min(self.w);
-        let y1 = (r.y + r.h).min(self.h);
+        let (cx0, cy0, cx1, cy1) = match self.clip {
+            Some(c) => (
+                c.x.max(0),
+                c.y.max(0),
+                (c.x + c.w).min(self.w),
+                (c.y + c.h).min(self.h),
+            ),
+            None => (0, 0, self.w, self.h),
+        };
+        let x0 = r.x.max(cx0);
+        let y0 = r.y.max(cy0);
+        let x1 = (r.x + r.w).min(cx1);
+        let y1 = (r.y + r.h).min(cy1);
         for y in y0..y1 {
             for x in x0..x1 {
                 self.put_pixel(x, y, col);
@@ -1178,7 +1367,34 @@ mod tests {
             assert!(
                 layout.panel_rect.y >= 0 && layout.panel_rect.y + layout.panel_rect.h <= h as i32
             );
-            assert_eq!(layout.rows.len(), HudItem::COUNT);
+            assert_eq!(
+                layout.rows.len(),
+                HudItem::COUNT,
+                "All 23 rows should fit cleanly without clipping at {w}x{h}"
+            );
+            assert!(
+                !layout.header_rect.intersects(layout.footer_rect),
+                "Header and footer overlapped at {w}x{h}"
+            );
+            for row in &layout.rows {
+                assert!(
+                    !row.row_rect.intersects(layout.header_rect),
+                    "Row {} overlapped header at {w}x{h}",
+                    row.item
+                );
+                assert!(
+                    !row.row_rect.intersects(layout.footer_rect),
+                    "Row {} overlapped footer at {w}x{h}",
+                    row.item
+                );
+                assert!(
+                    row.row_rect.y >= layout.viewport_rect.y
+                        && row.row_rect.y + row.row_rect.h
+                            <= layout.viewport_rect.y + layout.viewport_rect.h,
+                    "Row {} overflowed viewport at {w}x{h}",
+                    row.item
+                );
+            }
             for pair in layout.rows.windows(2) {
                 assert!(
                     !pair[0].row_rect.intersects(pair[1].row_rect),
@@ -1186,6 +1402,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hud_short_viewport_scrolls_keeps_selection_visible_and_preserves_footer() {
+        let mut hud = HudState::default();
+        let mut settings = LabSettings::default();
+        let tele = TelemetrySnapshot::default();
+
+        // Short 1024x500 viewport cannot fit all 23 rows simultaneously; scrolling must engage
+        let layout_top = compute_hud_layout_with_scroll(1024, 500, hud.scroll_offset, Some(0));
+        assert!(layout_top.visible_rows < HudItem::COUNT);
+        assert!(layout_top.can_scroll_down);
+        assert!(!layout_top.can_scroll_up);
+        for row in &layout_top.rows {
+            assert!(!row.row_rect.intersects(layout_top.footer_rect));
+            assert!(!row.row_rect.intersects(layout_top.header_rect));
+        }
+
+        // Navigate down to #19 AdaptiveVram (index 18) and verify it becomes visible and hit-testable
+        hud.selected_idx = HudItem::AdaptiveVram as usize;
+        hud.ensure_selected_visible(layout_top.visible_rows);
+        let (rgba, layout_scrolled) = render_hud_overlay_rgba(1024, 500, &hud, &settings, &tele);
+        assert_eq!(rgba.len(), 1024 * 500 * 4);
+        assert!(layout_scrolled.can_scroll_up);
+        let row19 = layout_scrolled
+            .rows
+            .iter()
+            .find(|r| r.item == HudItem::AdaptiveVram as usize)
+            .expect("Selected row #19 must be visible after scrolling");
+        assert!(!row19.row_rect.intersects(layout_scrolled.footer_rect));
+        let (consumed, act) = handle_hud_mouse_click(
+            &layout_scrolled,
+            &mut hud,
+            &mut settings,
+            row19.inc_rect.x + row19.inc_rect.w / 2,
+            row19.inc_rect.y + row19.inc_rect.h / 2,
+        );
+        assert!(consumed);
+        assert_eq!(act, HudAction::SettingChanged);
+        assert_ne!(
+            settings.vram_target,
+            crate::lab::AdaptiveVramTarget::Off,
+            "Clicking scrolled row #19 must mutate AdaptiveVram"
+        );
     }
 
     #[test]

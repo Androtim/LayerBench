@@ -1795,17 +1795,17 @@ SceneOut VS_Scene_V3(VSInput v)
     return o;
 }
 
-float4 SampleStreamedTile(uint slot, float2 uv)
+float4 SampleStreamedTile(uint slot, float2 uv, float2 dx_uv, float2 dy_uv)
 {
     uint s = slot & 7u;
-    if (s == 0u) return tex_stream0.SampleLevel(samp_linear, uv, 0.0f);
-    if (s == 1u) return tex_stream1.SampleLevel(samp_linear, uv, 0.0f);
-    if (s == 2u) return tex_stream2.SampleLevel(samp_linear, uv, 0.0f);
-    if (s == 3u) return tex_stream3.SampleLevel(samp_linear, uv, 0.0f);
-    if (s == 4u) return tex_stream4.SampleLevel(samp_linear, uv, 0.0f);
-    if (s == 5u) return tex_stream5.SampleLevel(samp_linear, uv, 0.0f);
-    if (s == 6u) return tex_stream6.SampleLevel(samp_linear, uv, 0.0f);
-    return tex_stream7.SampleLevel(samp_linear, uv, 0.0f);
+    if (s == 0u) return tex_stream0.SampleGrad(samp_linear, uv, dx_uv, dy_uv);
+    if (s == 1u) return tex_stream1.SampleGrad(samp_linear, uv, dx_uv, dy_uv);
+    if (s == 2u) return tex_stream2.SampleGrad(samp_linear, uv, dx_uv, dy_uv);
+    if (s == 3u) return tex_stream3.SampleGrad(samp_linear, uv, dx_uv, dy_uv);
+    if (s == 4u) return tex_stream4.SampleGrad(samp_linear, uv, dx_uv, dy_uv);
+    if (s == 5u) return tex_stream5.SampleGrad(samp_linear, uv, dx_uv, dy_uv);
+    if (s == 6u) return tex_stream6.SampleGrad(samp_linear, uv, dx_uv, dy_uv);
+    return tex_stream7.SampleGrad(samp_linear, uv, dx_uv, dy_uv);
 }
 
 float SampleShadowMode(float3 world_pos, float3 normal, float3 sun_dir, uint mode)
@@ -2028,15 +2028,21 @@ SkyMRT PS_Scene_HDR(SceneOut i)
     }
 
     // Active rotating sampling of streamed 4K/2K/1K PBR textures so the driver keeps chunks truly resident in VRAM
+    float2 st_dx = ddx(i.uv);
+    float2 st_dy = ddy(i.uv);
     if (u_heavy.x > 0u)
     {
-        uint s_slot = (uint(i.material.w * 7.0f + 0.5f) + uint(abs(i.world_pos.x + i.world_pos.z) * 0.25f) + u_extra.z) & 7u;
-        float4 st_alb = SampleStreamedTile(s_slot, i.uv * 0.5f);
-        float4 st_nrm = SampleStreamedTile((s_slot + 4u) & 7u, i.uv);
-        albedo *= lerp(float3(1.0f, 1.0f, 1.0f), st_alb.rgb * 1.15f, 0.28f);
+        uint sub_id = uint(i.material.w * 7.0f + 0.5f);
+        uint alb_slot = sub_id % 3u;
+        uint nrm_slot = 3u + (sub_id % 3u);
+        uint rgh_slot = 6u + (sub_id & 1u);
+        float4 st_alb = SampleStreamedTile(alb_slot, i.uv, st_dx, st_dy);
+        float4 st_nrm = SampleStreamedTile(nrm_slot, i.uv, st_dx, st_dy);
+        float4 st_rgh = SampleStreamedTile(rgh_slot, i.uv, st_dx, st_dy);
+        albedo *= lerp(float3(1.0f, 1.0f, 1.0f), saturate(st_alb.rgb * 1.08f), 0.16f);
         float3 st_t = st_nrm.xyz * 2.0f - 1.0f;
-        N = normalize(N + float3(st_t.x, st_t.y, 0.0f) * 0.08f);
-        rough = clamp(rough * lerp(0.88f, 1.12f, st_nrm.a), 0.08f, 0.96f);
+        N = normalize(N + float3(st_t.x, st_t.y, 0.0f) * 0.05f);
+        rough = clamp(rough * lerp(0.92f, 1.08f, st_rgh.r), 0.08f, 0.96f);
     }
 
     float3 lin_albedo = pow(max(albedo, 0.001f), 2.1f);
@@ -2151,6 +2157,7 @@ float4 PS_PostFX(QuadOut i) : SV_TARGET
         float refl_hit = 0.0f;
         int ssr_steps = (u_heavy.y >= 2u) ? 28 : ((u_heavy.w != 0u) ? 18 : 10);
         float ssr_stride = (u_heavy.y >= 2u) ? 0.14f : ((u_heavy.w != 0u) ? 0.20f : 0.32f);
+        float3 prev_sp = wp;
         for (int s = 1; s <= ssr_steps; s++)
         {
             float3 sp = wp + R * (float(s) * ssr_stride);
@@ -2163,10 +2170,29 @@ float4 PS_PostFX(QuadOut i) : SV_TARGET
             float scene_d = tex_slot2.SampleLevel(samp_point, r_uv, 0.0f).r;
             if (sndc.z > scene_d && (sndc.z - scene_d) < 0.03f)
             {
-                refl_col = tex_slot0.SampleLevel(samp_linear, r_uv, 0.0f).rgb;
+                float3 lo = prev_sp;
+                float3 hi = sp;
+                [unroll]
+                for (int r = 0; r < 2; r++)
+                {
+                    float3 mid = (lo + hi) * 0.5f;
+                    float4 mc = mul(float4(mid, 1.0f), u_view_proj);
+                    float3 mndc = mc.xyz / max(mc.w, 1e-4f);
+                    float2 m_uv = clamp(float2(mndc.x * 0.5f + 0.5f, -mndc.y * 0.5f + 0.5f) * u_scale_params.xy, min_uv, max_uv);
+                    float md = tex_slot2.SampleLevel(samp_point, m_uv, 0.0f).r;
+                    if (mndc.z > md)
+                        hi = mid;
+                    else
+                        lo = mid;
+                }
+                float4 fc = mul(float4(hi, 1.0f), u_view_proj);
+                float3 fndc = fc.xyz / max(fc.w, 1e-4f);
+                float2 f_uv = clamp(float2(fndc.x * 0.5f + 0.5f, -fndc.y * 0.5f + 0.5f) * u_scale_params.xy, min_uv, max_uv);
+                refl_col = tex_slot0.SampleLevel(samp_linear, f_uv, 0.0f).rgb;
                 refl_hit = 1.0f;
                 break;
             }
+            prev_sp = sp;
         }
         if (refl_hit > 0.5f)
             hdr = lerp(hdr, refl_col, saturate(gbuf.w * 0.55f));
