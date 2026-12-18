@@ -4,6 +4,8 @@
 
 It runs both **natively on Windows/Linux** and **inside 64-bit Windows compatibility layers** (such as `AnotherLayer`, Wine, or Proton) to verify loader & API-Set behavior, thread synchronization & all-core scaling, vectored exception chains, 64-way IOCP overlapped file I/O, Direct3D 12 / DXGI COM multi-queue, `ExecuteIndirect` multi-batch geometry, placed-heap & closed-loop signal-driven adaptive VRAM streaming, `720p / 1080p / 1440p / 4K` PBR + ray-traced rendering, built-in `EASU + RCAS` upscaling + Auto-DRS, 48 kHz spatial & 32-voice saturation audio, input/networking, and 60 FPS frame pacing.
 
+> **How this project is built:** LayerBench is human-directed and developed with AI coding agents, backed by human review, community contributions, zero external Rust crates, and repeatable multi-vendor GPU verification across NVIDIA, AMD, and Intel Arc hardware.
+
 ## Quick Start
 
 ### 1. Autonomous 9-Suite / 102-Check Conformance & Heavyweight Stress (`--auto` / `--heavy`)
