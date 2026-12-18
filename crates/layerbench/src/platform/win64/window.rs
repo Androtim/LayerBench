@@ -1062,7 +1062,7 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
 
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
     let class_name = to_wide("LayerBenchInteractiveWndClass");
-    let init_title = to_wide("LayerBench v0.4.0 | Adaptive Stress Lab | Initializing...");
+    let init_title = to_wide("LayerBench v0.4.1 | Adaptive Stress Lab | Initializing...");
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: super::ffi::CS_OWNDC,
@@ -1186,7 +1186,7 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
     let mut applied_voices = settings.audio_voices;
     let mut applied_preset = settings.workload_preset;
 
-    println!("LayerBench v0.4.0 | Adaptive Stress Lab active.");
+    println!("LayerBench v0.4.1 | Adaptive Stress Lab active.");
     println!(
         "Controls: Tab/F1 = toggle HUD | Mouse / Up,Down,Left,Right,Enter = live edit | 1..4 = 720p/1080p/1440p/4K | WASD/QE/RMB = camera | Space = pause | R = burst | Esc = quit"
     );
@@ -1625,7 +1625,7 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
         if title_timer_ms >= 250.0 {
             let (rw, rh) = settings.resolution.dimensions();
             let title_text = format!(
-                "LayerBench v0.4.0 [{} | {}] | {:.1} FPS | {}x{} ({}%) | Tris: {:.2}M | RT: {} | VRAM: {:.0}/{:.0} MiB | Tab/F1:HUD | 1-4:Res | Esc:Quit",
+                "LayerBench v0.4.1 [{} | {}] | {:.1} FPS | {}x{} ({}%) | Tris: {:.2}M | RT: {} | VRAM: {:.0}/{:.0} MiB | Tab/F1:HUD | 1-4:Res | Esc:Quit",
                 telemetry.backend_tag,
                 settings.workload_preset.label(),
                 telemetry.fps,

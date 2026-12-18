@@ -751,11 +751,11 @@ fn paint_hud_into_rgba(
         let first = layout.scroll_offset + 1;
         let last = (layout.scroll_offset + layout.visible_rows).min(HudItem::COUNT);
         format!(
-            "LAYERBENCH v0.4.0 | STRESS LAB ({first}-{last}/{})",
+            "LAYERBENCH v0.4.1 | STRESS LAB ({first}-{last}/{})",
             HudItem::COUNT
         )
     } else {
-        "LAYERBENCH v0.4.0 | ADAPTIVE STRESS LAB".to_string()
+        "LAYERBENCH v0.4.1 | ADAPTIVE STRESS LAB".to_string()
     };
     ctx.clip = Some(HudRect {
         x: header_rect.x,
