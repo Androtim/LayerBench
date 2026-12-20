@@ -305,6 +305,33 @@ pub struct RECT {
     pub bottom: i32,
 }
 
+pub type HMONITOR = *mut c_void;
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+#[derive(Default)]
+#[repr(C)]
+pub struct MONITORINFO {
+    pub cbSize: u32,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: u32,
+}
+
+#[derive(Default)]
+#[repr(C)]
+pub struct WINDOWINFO {
+    pub cbSize: u32,
+    pub rcWindow: RECT,
+    pub rcClient: RECT,
+    pub dwStyle: u32,
+    pub dwExStyle: u32,
+    pub dwWindowStatus: u32,
+    pub cxWindowBorders: u32,
+    pub cyWindowBorders: u32,
+    pub atomWindowType: ATOM,
+    pub wCreatorVersion: u16,
+}
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct POINT {
@@ -843,6 +870,57 @@ pub unsafe fn resolve_proc(dll_name: &str, proc_name: &[u8]) -> Option<*const c_
     }
     let sym = unsafe { GetProcAddress(hmod, proc_name.as_ptr() as *const i8) };
     if sym.is_null() { None } else { Some(sym) }
+}
+
+pub type DpiAwarenessContext = *mut c_void;
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE: DpiAwarenessContext =
+    -3isize as DpiAwarenessContext;
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: DpiAwarenessContext =
+    -4isize as DpiAwarenessContext;
+pub type SetThreadDpiAwarenessContext =
+    unsafe extern "system" fn(DpiAwarenessContext) -> DpiAwarenessContext;
+type GetDpiForWindow = unsafe extern "system" fn(HWND) -> u32;
+type AdjustWindowRectExForDpi = unsafe extern "system" fn(*mut RECT, u32, BOOL, u32, u32) -> BOOL;
+type GetWindowRect = unsafe extern "system" fn(HWND, *mut RECT) -> BOOL;
+type GetWindowInfo = unsafe extern "system" fn(HWND, *mut WINDOWINFO) -> BOOL;
+type MonitorFromWindow = unsafe extern "system" fn(HWND, u32) -> HMONITOR;
+type GetMonitorInfoW = unsafe extern "system" fn(HMONITOR, *mut MONITORINFO) -> BOOL;
+type IsWindowVisible = unsafe extern "system" fn(HWND) -> BOOL;
+
+pub struct WindowProbeFns {
+    pub set_context: Option<SetThreadDpiAwarenessContext>,
+    pub get_dpi: Option<GetDpiForWindow>,
+    pub adjust_rect: Option<AdjustWindowRectExForDpi>,
+    pub window_rect: Option<GetWindowRect>,
+    pub window_info: Option<GetWindowInfo>,
+    pub monitor_from_window: Option<MonitorFromWindow>,
+    pub monitor_info: Option<GetMonitorInfoW>,
+    pub is_visible: Option<IsWindowVisible>,
+}
+
+impl WindowProbeFns {
+    pub fn load() -> Self {
+        // User32 is already loaded by the static imports. Resolve the probe's
+        // new entry points individually for incomplete compatibility layers.
+        macro_rules! proc {
+            ($name:ident) => {
+                unsafe {
+                    resolve_proc("user32.dll", concat!(stringify!($name), "\0").as_bytes())
+                        .map(|p| std::mem::transmute::<*const c_void, $name>(p))
+                }
+            };
+        }
+        Self {
+            set_context: proc!(SetThreadDpiAwarenessContext),
+            get_dpi: proc!(GetDpiForWindow),
+            adjust_rect: proc!(AdjustWindowRectExForDpi),
+            window_rect: proc!(GetWindowRect),
+            window_info: proc!(GetWindowInfo),
+            monitor_from_window: proc!(MonitorFromWindow),
+            monitor_info: proc!(GetMonitorInfoW),
+            is_visible: proc!(IsWindowVisible),
+        }
+    }
 }
 
 /// Dynamically resolved `WaitOnAddress` family (works on kernelbase or api-ms-win-core-synch).

@@ -3,23 +3,24 @@
 //! XInput 4-slot GetState/SetState, Winsock2 TCP/UDP/non-blocking, closed-loop 60 FPS pacer,
 //! and live `--interactive` 3D window.
 
+mod probe;
+
 use super::d3d12_v3::D3d12LabRenderer;
 use super::ffi::{
     AF_INET, AdjustWindowRectEx, BITMAPINFO, BITMAPINFOHEADER, BeginPaint,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CW_USEDEFAULT, CloseHandle, CreateWaitableTimerExW,
     CreateWindowExW, DIB_RGB_COLORS, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    ERROR_DEVICE_NOT_CONNECTED, EndPaint, FD_SET, FIONBIO, GetAsyncKeyState, GetClientRect, GetDC,
-    GetModuleHandleW, GetSystemMetrics, HWND, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, IsIconic,
-    LPARAM, LRESULT, LoadCursorW, MINMAXINFO, MSG, PAINTSTRUCT, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, QpcClock, RECT, RegisterClassExW, ReleaseDC, SM_CXSCREEN, SM_CYSCREEN,
-    SOCK_DGRAM, SOCK_STREAM, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SPI_GETWORKAREA, SRCCOPY,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetWaitableTimer, SetWindowPos, SetWindowTextW, ShowWindow, Sleep, StretchDIBits,
-    SystemParametersInfoW, TIMER_ALL_ACCESS, TIMEVAL, TranslateMessage, UnregisterClassW, VK_1,
-    VK_2, VK_3, VK_4, VK_A, VK_D, VK_DOWN, VK_E, VK_ESCAPE, VK_F1, VK_LEFT, VK_Q, VK_R, VK_RETURN,
-    VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP, VK_W, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_USER, WNDCLASSEXW, WPARAM, WS_OVERLAPPEDWINDOW,
+    ERROR_DEVICE_NOT_CONNECTED, EndPaint, FD_SET, FIONBIO, GetAsyncKeyState, GetDC,
+    GetModuleHandleW, GetSystemMetrics, HWND, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, LPARAM,
+    LRESULT, LoadCursorW, MINMAXINFO, MSG, PAINTSTRUCT, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    QpcClock, RECT, RegisterClassExW, ReleaseDC, SM_CXSCREEN, SM_CYSCREEN, SOCK_DGRAM, SOCK_STREAM,
+    SOCKADDR_IN, SOCKET, SOCKET_ERROR, SPI_GETWORKAREA, SRCCOPY, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SetWaitableTimer, SetWindowPos, SetWindowTextW, ShowWindow, Sleep,
+    StretchDIBits, SystemParametersInfoW, TIMER_ALL_ACCESS, TIMEVAL, TranslateMessage,
+    UnregisterClassW, VK_1, VK_2, VK_3, VK_4, VK_A, VK_D, VK_DOWN, VK_E, VK_ESCAPE, VK_F1, VK_LEFT,
+    VK_Q, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SPACE, VK_TAB, VK_UP, VK_W, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW, WPARAM, WS_OVERLAPPEDWINDOW,
     WS_VISIBLE, WSACleanup, WSADATA, WSAEWOULDBLOCK, WSAGetLastError, WSAStartup,
     WaitForSingleObject, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
     XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
@@ -41,6 +42,7 @@ use crate::lab::{
 };
 use crate::math::Mat4;
 use crate::pak::{decode_mesh_bundle, decode_texture, ensure_and_verify_pak};
+use crate::platform::window_probe::record_checks;
 use crate::platform::{CheckRecorder, SuiteResult};
 use crate::scene::{CameraParams, SceneTextures, build_frame_constants, render_reference_scene};
 use std::collections::VecDeque;
@@ -48,123 +50,6 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-
-static PROBE_LAST_W: AtomicU32 = AtomicU32::new(0);
-static PROBE_LAST_H: AtomicU32 = AtomicU32::new(0);
-static PROBE_MINIMIZED_SEEN: AtomicBool = AtomicBool::new(false);
-static PROBE_DESTROYED: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "system" fn probe_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_GETMINMAXINFO => {
-            if lparam != 0 {
-                let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-                mmi.ptMaxTrackSize.x = 4096;
-                mmi.ptMaxTrackSize.y = 4096;
-            }
-            0
-        }
-        WM_SIZE => {
-            let w = (lparam & 0xFFFF) as u32;
-            let h = ((lparam >> 16) & 0xFFFF) as u32;
-            PROBE_LAST_W.store(w, Ordering::SeqCst);
-            PROBE_LAST_H.store(h, Ordering::SeqCst);
-            if w == 0 && h == 0 {
-                PROBE_MINIMIZED_SEEN.store(true, Ordering::SeqCst);
-            }
-            0
-        }
-        m if m == WM_USER + 1 => (wparam as isize).wrapping_add(lparam),
-        WM_DESTROY => {
-            PROBE_DESTROYED.store(true, Ordering::SeqCst);
-            0
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-struct ProbeWindow {
-    hwnd: HWND,
-    class_name: Vec<u16>,
-    hinst: super::ffi::HINSTANCE,
-}
-
-impl ProbeWindow {
-    fn create(width: i32, height: i32) -> Result<Self, String> {
-        PROBE_LAST_W.store(0, Ordering::SeqCst);
-        PROBE_LAST_H.store(0, Ordering::SeqCst);
-        PROBE_MINIMIZED_SEEN.store(false, Ordering::SeqCst);
-        PROBE_DESTROYED.store(false, Ordering::SeqCst);
-
-        let hinst = unsafe { GetModuleHandleW(ptr::null()) };
-        let class_name = to_wide("LayerBenchProbeWndClass");
-        let title = to_wide("LayerBench Probe");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
-            lpfnWndProc: Some(probe_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinst,
-            hIcon: ptr::null_mut(),
-            hCursor: unsafe { LoadCursorW(ptr::null_mut(), 32512usize as *const u16) },
-            hbrBackground: ptr::null_mut(),
-            lpszMenuName: ptr::null(),
-            lpszClassName: class_name.as_ptr(),
-            hIconSm: ptr::null_mut(),
-        };
-        if unsafe { RegisterClassExW(&wc) } == 0 {
-            return Err("RegisterClassExW failed".to_string());
-        }
-        let (ow, oh) = adjust_window_outer_size(width, height);
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                class_name.as_ptr(),
-                title.as_ptr(),
-                WS_OVERLAPPEDWINDOW,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                ow,
-                oh,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                hinst,
-                ptr::null_mut(),
-            )
-        };
-        if hwnd.is_null() {
-            unsafe { UnregisterClassW(class_name.as_ptr(), hinst) };
-            return Err("CreateWindowExW failed".to_string());
-        }
-        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-        pump_messages_briefly();
-        Ok(Self {
-            hwnd,
-            class_name,
-            hinst,
-        })
-    }
-}
-
-impl Drop for ProbeWindow {
-    fn drop(&mut self) {
-        if !self.hwnd.is_null() {
-            unsafe {
-                DestroyWindow(self.hwnd);
-            }
-            pump_messages_briefly();
-        }
-        unsafe {
-            UnregisterClassW(self.class_name.as_ptr(), self.hinst);
-        }
-    }
-}
 
 struct WsaGuard(bool);
 impl Drop for WsaGuard {
@@ -182,101 +67,10 @@ pub fn run_suite(pak_path: &Path, torture: bool) -> SuiteResult {
     let t0 = clock.now_ticks();
     let mut rec = CheckRecorder::with_capacity(11);
 
-    // Hold a probe window across checks 1..3 cleanly
-    let win_opt = ProbeWindow::create(1280, 720);
-
-    // 1. CreateWindowExW + message pump responsiveness
-    rec.record(
-        "win32_create_message_pump",
-        "CreateWindowExW & Message Pump Responsiveness",
-        || {
-            let win = win_opt.as_ref().map_err(|e| e.clone())?;
-            let sz = get_client_size(win.hwnd);
-            let echo = unsafe { SendMessageW(win.hwnd, WM_USER + 1, 0x1000, 0x0234) };
-            pump_messages_briefly();
-            if sz != (1280, 720) || echo != 0x1234 {
-                return Err(format!(
-                    "Window init/echo mismatch: size={sz:?}, echo=0x{echo:x}"
-                ));
-            }
-            Ok(format!("1280x720 created, WM_USER echo=0x{echo:x}"))
-        },
-    );
-
-    // 2. 0x0 minimized window survival (SW_MINIMIZE + divide-by-zero safety)
-    rec.record(
-        "win32_minimized_0x0_survival",
-        "0x0 Minimized Window Survival (0 Div-By-Zero)",
-        || {
-            let win = win_opt.as_ref().map_err(|e| e.clone())?;
-            unsafe { ShowWindow(win.hwnd, SW_MINIMIZE) };
-            pump_messages_briefly();
-            let min_sz = get_client_size(win.hwnd);
-            let iconic = unsafe { IsIconic(win.hwnd) } != 0;
-            let fc = build_frame_constants(min_sz.0, min_sz.1, &CameraParams::default(), Mat4::IDENTITY);
-            let finite_ok = fc.view_proj.iter().all(|v| v.is_finite())
-                && fc.render_params.iter().all(|v| v.is_finite());
-
-            unsafe { ShowWindow(win.hwnd, SW_RESTORE) };
-            pump_messages_briefly();
-            let restored = get_client_size(win.hwnd);
-
-            if (!iconic && min_sz != (0, 0)) || !finite_ok || restored != (1280, 720) {
-                return Err(format!(
-                    "Minimized survival issue: min={min_sz:?}, iconic={iconic}, finite={finite_ok}, restored={restored:?}"
-                ));
-            }
-            Ok(format!(
-                "min={min_sz:?} (iconic={iconic}, wm_size_0x0={}) -> restored {restored:?}",
-                PROBE_MINIMIZED_SEEN.load(Ordering::SeqCst)
-            ))
-        },
-    );
-
-    // 3. Rapid multi-size resize storm
-    let mut resize_ok = false;
-    rec.record(
-        "win32_rapid_resize_storm",
-        "Rapid Multi-Size Resize Storm (to 1080p & back)",
-        || {
-            let win = win_opt.as_ref().map_err(|e| e.clone())?;
-            let sequence = [
-                (1280, 720),
-                (960, 540),
-                (640, 360),
-                (1920, 1080),
-                (1280, 720),
-            ];
-            let rounds = if torture { 3usize } else { 1usize };
-            for _ in 0..rounds {
-                for &(w, h) in &sequence {
-                    let (ow, oh) = adjust_window_outer_size(w, h);
-                    unsafe {
-                        SetWindowPos(
-                            win.hwnd,
-                            ptr::null_mut(),
-                            0,
-                            0,
-                            ow,
-                            oh,
-                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                    pump_messages_briefly();
-                    let cur = get_client_size(win.hwnd);
-                    if cur != (w as u32, h as u32) {
-                        return Err(format!("Resize target ({w},{h}) gave {cur:?}"));
-                    }
-                }
-            }
-            resize_ok = true;
-            Ok(format!(
-                "{} resize transitions verified (640x360..1920x1080)",
-                sequence.len() * rounds
-            ))
-        },
-    );
-    drop(win_opt);
+    let mut details = {
+        let mut window = probe::ProbeWindow::new();
+        record_checks(&mut window, &mut rec, torture)
+    };
 
     // 4. XInputGetState 4-slot poll (0..3)
     let mut xinput_dll = "unavailable";
@@ -504,8 +298,6 @@ pub fn run_suite(pak_path: &Path, torture: bool) -> SuiteResult {
     let elapsed_ms = clock.elapsed_ms(t0, clock.now_ticks());
     let passed = rec.all_passed();
 
-    let mut details = JsonValue::object();
-    details.push_field("window_resize_ok", JsonValue::from(resize_ok));
     details.push_field("xinput_dll", JsonValue::from(xinput_dll));
     details.push_field("xinput_connected_slots", JsonValue::from(xinput_connected));
     details.push_field("winsock2_loopback_ok", JsonValue::from(ws2_tcp_ok));
@@ -565,14 +357,6 @@ fn pump_messages_briefly() {
             DispatchMessageW(&msg);
         }
     }
-}
-
-fn get_client_size(hwnd: HWND) -> (u32, u32) {
-    let mut rc = RECT::default();
-    unsafe {
-        GetClientRect(hwnd, &mut rc);
-    }
-    ((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32)
 }
 
 struct SocketGuard(SOCKET);

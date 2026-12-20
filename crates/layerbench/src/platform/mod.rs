@@ -9,6 +9,8 @@ use std::time::Instant;
 pub mod portable;
 #[cfg(windows)]
 pub mod win64;
+#[cfg(any(windows, test))]
+mod window_probe;
 
 pub const ALL_SUITE_IDS: [&str; 9] = [
     "01_pe64_loader_tls",
