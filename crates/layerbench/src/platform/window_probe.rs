@@ -263,6 +263,10 @@ impl Sample {
         Ok(())
     }
 
+    fn clamped(&self) -> Option<bool> {
+        self.placement.map(|p| p.client != self.requested)
+    }
+
     fn json(&self, error: Option<&str>) -> JsonValue {
         let mut result = JsonValue::object();
         result.push_field("dpi", optional(self.geometry.dpi, JsonValue::from));
@@ -289,13 +293,7 @@ impl Sample {
             optional(self.placement.map(|p| p.client), size_json),
         );
         result.push_field("measured_client", optional(self.measured, size_json));
-        result.push_field(
-            "clamped",
-            optional(
-                self.placement.map(|p| p.client != self.requested),
-                JsonValue::from,
-            ),
-        );
+        result.push_field("clamped", optional(self.clamped(), JsonValue::from));
         result.push_field(
             "calculated_position",
             optional(self.placement.map(|p| p.position), |(x, y)| {
@@ -394,6 +392,7 @@ pub(super) fn record_checks(
             let mut minimized_message = None;
             let mut finite = None;
             let mut restored_iconic = None;
+            let mut restored_visible = None;
             let result = (|| {
                 if !ready {
                     return Err("Probe window unavailable after creation".into());
@@ -414,14 +413,17 @@ pub(super) fn record_checks(
                 // Restore even if the minimized measurement failed.
                 probe.show(Show::Restore);
                 restored_iconic = Some(probe.iconic());
+                restored_visible = Some(probe.visible());
                 let restore_measurement = sample.measure(probe);
                 min_size?;
                 restore_measurement?;
+                if restored_visible == Some(false) {
+                    return Err("Window restore: window is hidden".into());
+                }
                 sample.verify("Window restore")?;
                 if (iconic != Some(true) && minimized != Some((0, 0)))
                     || finite != Some(true)
                     || restored_iconic != Some(false)
-                    || !probe.visible()
                 {
                     return Err(format!(
                         "Minimized survival issue: min={minimized:?}, iconic={iconic:?}, finite={finite:?}, restored iconic={restored_iconic:?}"
@@ -441,6 +443,7 @@ pub(super) fn record_checks(
             json.push_field("wm_size_0x0", optional(minimized_message, JsonValue::from));
             json.push_field("finite", optional(finite, JsonValue::from));
             json.push_field("restored_iconic", optional(restored_iconic, JsonValue::from));
+            json.push_field("restored_visible", optional(restored_visible, JsonValue::from));
             report.push_field("restore", json);
             result
         },
@@ -449,10 +452,11 @@ pub(super) fn record_checks(
     let mut resize_ok = false;
     rec.record(
         "win32_rapid_resize_storm",
-        "Rapid Multi-Size Resize Storm (to 1080p & back)",
+        "Rapid Multi-Size Resize Storm",
         || {
             let mut steps = Vec::new();
-            let rounds = if torture { 3 } else { 1 };
+            let mut clamped_steps = 0;
+            let rounds: usize = if torture { 3 } else { 1 };
             let result = (|| {
                 if !ready {
                     return Err("Probe window unavailable after creation".into());
@@ -478,11 +482,12 @@ pub(super) fn record_checks(
                         json.push_field("step", JsonValue::from(step + 1));
                         steps.push(json);
                         result?;
+                        clamped_steps += usize::from(sample.clamped() == Some(true));
                     }
                 }
                 Ok(format!(
-                    "{} resize transitions verified (640x360..1920x1080)",
-                    RESIZE_SEQUENCE.len() * rounds
+                    "{} resize steps verified ({clamped_steps} clamped)",
+                    steps.len()
                 ))
             })();
             let cleanup = probe.close();
@@ -723,6 +728,7 @@ mod tests {
         wrong_step: Option<usize>,
         bad_restore: bool,
         still_iconic: bool,
+        hidden_after_restore: bool,
         echo: isize,
         failure: Option<&'static str>,
     }
@@ -740,6 +746,7 @@ mod tests {
                 wrong_step: None,
                 bad_restore: false,
                 still_iconic: false,
+                hidden_after_restore: false,
                 echo: 0x1234,
                 failure: None,
             }
@@ -788,6 +795,7 @@ mod tests {
         }
         fn visible(&self) -> bool {
             self.phase.get() != "hidden"
+                && !(self.phase.get() == "restore" && self.hidden_after_restore)
         }
         fn iconic(&self) -> bool {
             self.phase.get() == "minimize" || (self.phase.get() == "restore" && self.still_iconic)
@@ -929,9 +937,35 @@ mod tests {
     }
 
     #[test]
+    fn hidden_restored_window_has_a_distinct_diagnostic() {
+        let mut probe = Fake::new(SMALL);
+        probe.hidden_after_restore = true;
+        let (_, rec, details) = check(probe, false);
+        assert_eq!(outcomes(&rec), [true, false, false]);
+        assert_eq!(rec.checks[1].metric, "Window restore: window is hidden");
+        let json = details.to_pretty_string();
+        assert!(json.contains("\"error\": \"Window restore: window is hidden\""));
+        assert!(json.contains("\"restored_iconic\": false"));
+        assert!(json.contains("\"restored_visible\": false"));
+    }
+
+    #[test]
+    fn resize_counts_verified_steps_when_every_request_clamps_to_the_same_size() {
+        // A 644x362 work area with a 16x40 frame fits a 628x322 client.
+        let (probe, rec, _) = check(Fake::new(rect(0, 0, 644, 362)), true);
+        assert!(rec.all_passed());
+        assert_eq!(probe.sizes.into_inner(), [(628, 322); 16]);
+        assert_eq!(
+            rec.checks[2].metric,
+            "15 resize steps verified (15 clamped)"
+        );
+    }
+
+    #[test]
     fn torture_checks_all_requested_steps_and_reports_signed_geometry() {
         let (probe, rec, details) = check(Fake::new(SMALL), true);
         assert!(rec.all_passed());
+        assert_eq!(rec.checks[2].metric, "15 resize steps verified (9 clamped)");
         let expected = [
             (1067, 553),
             (960, 540),
