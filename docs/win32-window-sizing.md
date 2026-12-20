@@ -68,10 +68,12 @@ represented by `null`. A failed API call or unusable geometry fails the
 affected check and leaves unmeasured or uncalculated values as `null`.
 
 The `create` phase also records the numeric `echo`. The `restore` phase adds
-`minimized_client`, `minimized_iconic`, `wm_size_0x0`, `finite`, and
-`restored_iconic`. Its target is calculated before minimizing, while the
-window still has its normal frame. A measured `[0, 0]` is distinct from a
-failed query. `resize_steps` records each attempted step through the first
-failure using one-based `round` and `step` fields. Earlier steps stay
-available in the report. `resize_error` records a resize or teardown failure
-and `cleanup_errors` lists individual failures during teardown.
+`minimized_client`, `minimized_iconic`, `wm_size_0x0`, `finite`,
+`restored_iconic`, and `restored_visible`. Its target is calculated before
+minimizing, while the window still has its normal frame. A measured `[0, 0]`
+is distinct from a failed query. `resize_steps` records each attempted step
+through the first failure using one-based `round` and `step` fields. Earlier
+steps stay available in the report. A successful resize check reports how many
+steps it verified and how many used a reduced target. `resize_error` records
+a resize or teardown failure and `cleanup_errors` lists individual failures
+during teardown.
