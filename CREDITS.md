@@ -13,4 +13,5 @@ Every contributor whose pull request, edge-case proposal, decisive bug log, or
 hardware compatibility report helps improve LayerBench is credited here and in
 release notes.
 
-- *Community contributors and hardware testers will be listed here as PRs and verified reports land — thank you for testing and filing hardware reports!*
+- **@Duty188** — Reported the Win32 window size failures in Suite 08.
+- **ROG Ally tester (a friend of @Duty188)** — Ran the hardware tests and supplied the reports for Issue #3.
