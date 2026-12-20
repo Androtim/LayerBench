@@ -245,20 +245,18 @@ impl Sample {
         Ok(())
     }
 
-    fn verify(&self, context: &str) -> Result<(), String> {
+    fn verify(&self) -> Result<(), String> {
         let expected = self.placement.map(|p| p.client);
         if self.measured != expected || self.measured.is_none() {
             return Err(format!(
-                "{context}: requested={:?}, calculated={expected:?}, measured={:?}",
+                "client size mismatch (requested={:?}, calculated={expected:?}, measured={:?})",
                 self.requested, self.measured
             ));
         }
         if let (Some(area), Some(outer)) = (self.geometry.work_area, self.measured_outer)
             && !area.contains(outer)
         {
-            return Err(format!(
-                "{context}: window {outer:?} outside work area {area:?}"
-            ));
+            return Err(format!("window {outer:?} outside work area {area:?}"));
         }
         Ok(())
     }
@@ -363,8 +361,8 @@ pub(super) fn record_checks(
                 echo = Some(response);
                 sample.measure(probe)?;
                 sample
-                    .verify("Window init")
-                    .map_err(|e| format!("{e}, echo=0x{response:x}"))?;
+                    .verify()
+                    .map_err(|e| format!("Window init: {e}, echo=0x{response:x}"))?;
                 if response != 0x1234 {
                     return Err(format!(
                         "Window init: WM_USER echo=0x{response:x}, expected 0x1234"
@@ -414,13 +412,24 @@ pub(super) fn record_checks(
                 probe.show(Show::Restore);
                 restored_iconic = Some(probe.iconic());
                 restored_visible = Some(probe.visible());
-                let restore_measurement = sample.measure(probe);
-                min_size?;
-                restore_measurement?;
+                match (min_size, sample.measure(probe)) {
+                    (Err(minimized), Err(restored)) => {
+                        return Err(format!(
+                            "Measuring minimized window: {minimized}. Measuring restored window: {restored}"
+                        ));
+                    }
+                    (Err(error), Ok(())) => {
+                        return Err(format!("Measuring minimized window: {error}"));
+                    }
+                    (Ok(_), Err(error)) => {
+                        return Err(format!("Measuring restored window: {error}"));
+                    }
+                    (Ok(_), Ok(())) => {}
+                }
                 if restored_visible == Some(false) {
                     return Err("Window restore: window is hidden".into());
                 }
-                sample.verify("Window restore")?;
+                sample.verify().map_err(|error| format!("Window restore: {error}"))?;
                 if (iconic != Some(true) && minimized != Some((0, 0)))
                     || finite != Some(true)
                     || restored_iconic != Some(false)
@@ -473,7 +482,7 @@ pub(super) fn record_checks(
                             if !probe.visible() || probe.iconic() {
                                 return Err("Probe window left its normal state".into());
                             }
-                            sample.verify("Client size mismatch")
+                            sample.verify()
                         })();
                         let result = result
                             .map_err(|e| format!("Resize round {round}, step {}: {e}", step + 1));
@@ -726,6 +735,9 @@ mod tests {
         sizes: RefCell<Vec<Size>>,
         force_size: Option<Size>,
         wrong_step: Option<usize>,
+        outside_step: Option<usize>,
+        minimized_query_error: Option<&'static str>,
+        restored_query_error: Option<&'static str>,
         bad_restore: bool,
         still_iconic: bool,
         hidden_after_restore: bool,
@@ -744,6 +756,9 @@ mod tests {
                 sizes: RefCell::new(Vec::new()),
                 force_size: None,
                 wrong_step: None,
+                outside_step: None,
+                minimized_query_error: None,
+                restored_query_error: None,
                 bad_restore: false,
                 still_iconic: false,
                 hidden_after_restore: false,
@@ -805,11 +820,14 @@ mod tests {
         }
         fn client_size(&self) -> Result<Size, String> {
             if self.phase.get() == "minimize" {
-                return if self.failure == Some("GetClientRect") {
-                    Err("GetClientRect failed".into())
-                } else {
-                    Ok((0, 0))
-                };
+                return self
+                    .minimized_query_error
+                    .map_or(Ok((0, 0)), |error| Err(error.into()));
+            }
+            if self.phase.get() == "restore"
+                && let Some(error) = self.restored_query_error
+            {
+                return Err(error.into());
             }
             let expected = self.placement.get().unwrap().client;
             if (self.phase.get() == "restore" && self.bad_restore)
@@ -832,7 +850,10 @@ mod tests {
                 outer: (w, h),
                 ..
             } = self.placement.get().unwrap();
-            let x = if self.failure == Some("outside") {
+            let x = if self.failure == Some("outside")
+                || (self.phase.get() == "resize"
+                    && self.outside_step == Some(self.position_calls.get() - 1))
+            {
                 self.area.left - 1
             } else {
                 x
@@ -932,7 +953,11 @@ mod tests {
         resize.wrong_step = Some(3);
         let (probe, rec, _) = check(resize, true);
         assert_eq!(outcomes(&rec), [true, true, false]);
-        assert!(rec.checks[2].metric.contains("round 1, step 3"));
+        assert!(
+            rec.checks[2]
+                .metric
+                .starts_with("Resize round 1, step 3: client size mismatch")
+        );
         assert_eq!(probe.position_calls.get(), 4);
     }
 
@@ -1002,11 +1027,67 @@ mod tests {
     }
 
     #[test]
+    fn exact_client_size_outside_work_area_reports_only_the_placement_failure() {
+        let mut probe = Fake::new(SMALL);
+        probe.outside_step = Some(9);
+        let (_, rec, details) = check(probe, true);
+        let metric = "Resize round 2, step 4: window Rect { left: -1101, top: 60, right: -18, bottom: 653 } outside work area Rect { left: -1100, top: 60, right: -17, bottom: 653 }";
+        assert_eq!(outcomes(&rec), [true, true, false]);
+        assert_eq!(rec.checks[2].metric, metric);
+        let json = details.to_pretty_string();
+        assert!(json.contains(&format!("\"error\": \"{metric}\"")));
+        assert!(json.contains(&format!("\"resize_error\": \"{metric}\"")));
+    }
+
+    #[test]
+    fn minimize_and_restore_query_errors_identify_the_phase_in_cli_and_json() {
+        let minimized = "GetClientRect failed (Win32 error 1400)";
+        let restored = "GetClientRect failed (Win32 error 6)";
+        let cases = [
+            (
+                Some(minimized),
+                None,
+                format!("Measuring minimized window: {minimized}"),
+            ),
+            (
+                None,
+                Some(restored),
+                format!("Measuring restored window: {restored}"),
+            ),
+            (
+                Some(minimized),
+                Some(restored),
+                format!(
+                    "Measuring minimized window: {minimized}. Measuring restored window: {restored}"
+                ),
+            ),
+        ];
+        for (minimized_error, restored_error, metric) in cases {
+            let mut probe = Fake::new(SMALL);
+            probe.minimized_query_error = minimized_error;
+            probe.restored_query_error = restored_error;
+            let (_, rec, details) = check(probe, false);
+            assert_eq!(outcomes(&rec), [true, false, true]);
+            assert_eq!(rec.checks[1].metric, metric);
+            let json = details.to_pretty_string();
+            assert!(json.contains(&format!("\"error\": \"{metric}\"")));
+            assert!(json.contains("\"restored_visible\": true"));
+            assert_eq!(
+                json.contains("\"minimized_client\": null"),
+                minimized_error.is_some()
+            );
+            assert_eq!(
+                json.contains("\"measured_client\": null"),
+                restored_error.is_some()
+            );
+        }
+    }
+
+    #[test]
     fn query_move_and_cleanup_failures_keep_diagnostics_and_never_accept_stale_measurements() {
         for (operation, expected) in [
             ("CreateWindowExW", [false, false, false]),
             ("GetMonitorInfoW", [false, false, false]),
-            ("GetClientRect", [true, false, true]),
             ("SetWindowPos", [true, true, false]),
             ("GetWindowRect", [false, false, false]),
             ("outside", [false, false, false]),
@@ -1023,11 +1104,6 @@ mod tests {
                 "\"window_resize_ok\": false"
             }));
             match operation {
-                "GetClientRect" => {
-                    assert!(json.contains("\"minimized_client\": null"));
-                    assert!(json.contains("\"restored_iconic\": false"));
-                    assert!(json.contains("GetClientRect failed"));
-                }
                 "SetWindowPos" => {
                     assert!(json.contains("\"measured_client\": null"));
                     assert!(json.contains("Resize round 1, step 1: SetWindowPos failed"));
