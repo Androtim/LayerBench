@@ -11,18 +11,20 @@ pub enum WorkloadPreset {
     Standard,
     Heavy,
     Extreme,
+    Traversal,
 }
 
 impl WorkloadPreset {
-    pub const ALL: [Self; 3] = [Self::Standard, Self::Heavy, Self::Extreme];
+    pub const ALL: [Self; 4] = [Self::Standard, Self::Heavy, Self::Extreme, Self::Traversal];
 
     pub fn from_str_cli(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "standard" | "std" | "base" | "baseline" => Ok(Self::Standard),
             "heavy" | "aaa" => Ok(Self::Heavy),
             "extreme" | "ultra" | "max" => Ok(Self::Extreme),
+            "traversal" | "streaming" | "stutter" | "fast-traversal" => Ok(Self::Traversal),
             other => Err(format!(
-                "Invalid --preset '{other}'. Expected: standard, heavy, or extreme"
+                "Invalid --preset '{other}'. Expected: standard, heavy, extreme, or traversal"
             )),
         }
     }
@@ -32,6 +34,7 @@ impl WorkloadPreset {
             Self::Standard => "standard",
             Self::Heavy => "heavy",
             Self::Extreme => "extreme",
+            Self::Traversal => "traversal",
         }
     }
 
@@ -40,6 +43,7 @@ impl WorkloadPreset {
             Self::Standard => "Standard (Baseline)",
             Self::Heavy => "Heavy (AAA Citadel)",
             Self::Extreme => "Extreme (Full Stress)",
+            Self::Traversal => "Traversal (Streaming Stutter)",
         }
     }
 
@@ -803,6 +807,19 @@ impl LabSettings {
                 self.vram_target = AdaptiveVramTarget::Pct(85);
                 self.cpu_workers = self.host_logical_cores.max(1);
             }
+            WorkloadPreset::Traversal => {
+                self.rt_mode = RtMode::Off;
+                self.soft_shadows = SoftShadowMode::High;
+                self.ssao = true;
+                self.ssr = false;
+                self.volumetric_fog = false;
+                self.taa = false;
+                self.bloom_aces = true;
+                self.complexity = ComplexityLevel::X4;
+                self.point_lights = 16;
+                self.vram_target = AdaptiveVramTarget::Off;
+                self.cpu_workers = 4.min(self.host_logical_cores.max(1));
+            }
         }
         self.sanitize();
     }
@@ -1206,6 +1223,14 @@ pub struct TelemetrySnapshot {
     pub fps: f64,
     pub one_pct_low_fps: f64,
     pub point_one_pct_low_fps: f64,
+    pub low_0_01pct_fps: f64,
+    pub p99_ms: f64,
+    pub p999_ms: f64,
+    pub p9999_ms: f64,
+    pub pct_over_16_67ms: f64,
+    pub pct_over_33_33ms: f64,
+    pub hitch_count_33ms: u64,
+    pub max_frame_ms: f64,
     pub gpu_ms: f64,
     pub frame_ms: f64,
     pub vram_used_mb: f64,
@@ -1235,6 +1260,14 @@ impl Default for TelemetrySnapshot {
             fps: 60.0,
             one_pct_low_fps: 58.0,
             point_one_pct_low_fps: 55.0,
+            low_0_01pct_fps: 55.0,
+            p99_ms: 17.24,
+            p999_ms: 18.18,
+            p9999_ms: 18.18,
+            pct_over_16_67ms: 0.0,
+            pct_over_33_33ms: 0.0,
+            hitch_count_33ms: 0,
+            max_frame_ms: 18.18,
             gpu_ms: 4.5,
             frame_ms: 16.67,
             vram_used_mb: 128.0,
@@ -1265,22 +1298,109 @@ impl TelemetrySnapshot {
         }
         self.frametime_history_ms.push(ms.clamp(0.05, 100.0));
     }
+
+    pub fn apply_frametime_stats(&mut self, st: &FrametimeStats) {
+        self.fps = st.avg_fps;
+        self.one_pct_low_fps = st.low_1pct_fps;
+        self.point_one_pct_low_fps = st.low_0_1pct_fps;
+        self.low_0_01pct_fps = st.low_0_01pct_fps;
+        self.p99_ms = st.p99_ms;
+        self.p999_ms = st.p999_ms;
+        self.p9999_ms = st.p9999_ms;
+        self.pct_over_16_67ms = st.pct_over_16_67ms;
+        self.pct_over_33_33ms = st.pct_over_33_33ms;
+        self.hitch_count_33ms = st.hitch_count_33ms;
+        self.max_frame_ms = st.max_frame_ms;
+    }
+}
+
+/// 60 Hz frame budget threshold in milliseconds (strictly greater counts as over budget).
+pub const FRAME_BUDGET_60HZ_MS: f64 = 16.667;
+/// 30 Hz frame budget threshold in milliseconds (strictly greater counts as a 33 ms hitch).
+pub const FRAME_BUDGET_30HZ_MS: f64 = 33.333;
+
+/// Full frametime consistency and hitch telemetry computed from a slice of frame times (ms).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrametimeStats {
+    pub frame_count: usize,
+    pub avg_fps: f64,
+    pub avg_frame_ms: f64,
+    pub min_frame_ms: f64,
+    pub max_frame_ms: f64,
+    pub low_1pct_fps: f64,
+    pub p99_ms: f64,
+    pub low_0_1pct_fps: f64,
+    pub p999_ms: f64,
+    pub low_0_01pct_fps: f64,
+    pub p9999_ms: f64,
+    pub pct_over_16_67ms: f64,
+    pub pct_over_33_33ms: f64,
+    pub hitch_count_33ms: u64,
+}
+
+/// Computes full frametime percentiles (`1%`, `0.1%`, `0.01%` lows and `p99`, `p999`, `p9999`)
+/// and hitch rates (`% > 16.667 ms`, `% > 33.333 ms`, `hitch_count_33ms`, `max_frame_ms`).
+pub fn compute_frametime_stats(frame_ms: &[f64]) -> FrametimeStats {
+    let n = frame_ms.len();
+    if n == 0 {
+        return FrametimeStats::default();
+    }
+
+    let mut sorted: Vec<f64> = frame_ms.to_vec();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+
+    let sum: f64 = sorted.iter().sum();
+    let avg_frame_ms = sum / (n as f64);
+    let safe_mean = avg_frame_ms.max(0.01);
+    let max_frame_ms = sorted[0];
+    let min_frame_ms = sorted[n - 1];
+
+    let n1 = (n / 100).max(1);
+    let n01 = (n / 1000).max(1);
+    let n001 = (n / 10_000).max(1);
+
+    let avg_1 = (sorted[..n1].iter().sum::<f64>() / (n1 as f64)).max(0.01);
+    let avg_01 = (sorted[..n01].iter().sum::<f64>() / (n01 as f64)).max(0.01);
+    let avg_001 = (sorted[..n001].iter().sum::<f64>() / (n001 as f64)).max(0.01);
+
+    let p99_ms = sorted[n1 - 1];
+    let p999_ms = sorted[n01 - 1];
+    let p9999_ms = sorted[n001 - 1];
+
+    let mut over_16 = 0u64;
+    let mut over_33 = 0u64;
+    for &dt in &sorted {
+        if dt > FRAME_BUDGET_60HZ_MS {
+            over_16 += 1;
+        }
+        if dt > FRAME_BUDGET_30HZ_MS {
+            over_33 += 1;
+        }
+    }
+
+    let denom = n as f64;
+    FrametimeStats {
+        frame_count: n,
+        avg_fps: 1000.0 / safe_mean,
+        avg_frame_ms,
+        min_frame_ms,
+        max_frame_ms,
+        low_1pct_fps: 1000.0 / avg_1,
+        p99_ms,
+        low_0_1pct_fps: 1000.0 / avg_01,
+        p999_ms,
+        low_0_01pct_fps: 1000.0 / avg_001,
+        p9999_ms,
+        pct_over_16_67ms: (over_16 as f64 / denom) * 100.0,
+        pct_over_33_33ms: (over_33 as f64 / denom) * 100.0,
+        hitch_count_33ms: over_33,
+    }
 }
 
 /// Computes `(avg_fps, 1%_low_fps, 0.1%_low_fps)` from a sample window of frame times in milliseconds.
 pub fn compute_fps_percentiles(frame_ms: &[f64]) -> (f64, f64, f64) {
-    if frame_ms.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-    let sum: f64 = frame_ms.iter().sum();
-    let mean = (sum / frame_ms.len() as f64).max(0.01);
-    let mut sorted = frame_ms.to_vec();
-    sorted.sort_by(|a, b| b.total_cmp(a));
-    let n1 = (sorted.len() / 100).max(1);
-    let n01 = (sorted.len() / 1000).max(1);
-    let avg_1 = (sorted[..n1].iter().sum::<f64>() / n1 as f64).max(0.01);
-    let avg_01 = (sorted[..n01].iter().sum::<f64>() / n01 as f64).max(0.01);
-    (1000.0 / mean, 1000.0 / avg_1, 1000.0 / avg_01)
+    let st = compute_frametime_stats(frame_ms);
+    (st.avg_fps, st.low_1pct_fps, st.low_0_1pct_fps)
 }
 
 /// Single resolution / RT entry recorded by `--res matrix`.
@@ -1295,6 +1415,14 @@ pub struct ResolutionMatrixEntry {
     pub avg_fps: f64,
     pub one_percent_low_fps: f64,
     pub point_one_percent_low_fps: f64,
+    pub low_0_01pct_fps: f64,
+    pub p99_ms: f64,
+    pub p999_ms: f64,
+    pub p9999_ms: f64,
+    pub pct_over_16_67ms: f64,
+    pub pct_over_33_33ms: f64,
+    pub hitch_count_33ms: u64,
+    pub max_frame_ms: f64,
     pub gpu_ms: f64,
     pub vram_used_mb: f64,
     pub vram_budget_mb: f64,
@@ -1589,5 +1717,100 @@ mod tests {
             other => panic!("Expected recovery stream, got {other:?}"),
         }
         assert!(ctrl.restreamed_chunks_total > 0);
+    }
+
+    #[test]
+    fn frametime_stats_handles_empty_single_and_uniform_rates() {
+        let empty = compute_frametime_stats(&[]);
+        assert_eq!(empty.frame_count, 0);
+        assert_eq!(empty.avg_fps, 0.0);
+        assert_eq!(empty.max_frame_ms, 0.0);
+        assert_eq!(empty.hitch_count_33ms, 0);
+
+        let one = compute_frametime_stats(&[20.0]);
+        assert_eq!(one.frame_count, 1);
+        assert!((one.avg_fps - 50.0).abs() < 1e-6);
+        assert!((one.low_1pct_fps - 50.0).abs() < 1e-6);
+        assert!((one.low_0_1pct_fps - 50.0).abs() < 1e-6);
+        assert!((one.low_0_01pct_fps - 50.0).abs() < 1e-6);
+        assert!((one.p99_ms - 20.0).abs() < 1e-6);
+        assert!((one.p999_ms - 20.0).abs() < 1e-6);
+        assert!((one.p9999_ms - 20.0).abs() < 1e-6);
+        assert!((one.max_frame_ms - 20.0).abs() < 1e-6);
+        assert!((one.pct_over_16_67ms - 100.0).abs() < 1e-6);
+        assert_eq!(one.pct_over_33_33ms, 0.0);
+        assert_eq!(one.hitch_count_33ms, 0);
+
+        let uniform_60 = vec![1000.0 / 60.0; 240];
+        let s60 = compute_frametime_stats(&uniform_60);
+        assert!((s60.avg_fps - 60.0).abs() < 1e-6);
+        assert!((s60.low_1pct_fps - 60.0).abs() < 1e-6);
+        assert!((s60.low_0_1pct_fps - 60.0).abs() < 1e-6);
+        assert!((s60.low_0_01pct_fps - 60.0).abs() < 1e-6);
+        assert_eq!(s60.pct_over_16_67ms, 0.0);
+        assert_eq!(s60.pct_over_33_33ms, 0.0);
+        assert_eq!(s60.hitch_count_33ms, 0);
+
+        let uniform_120 = vec![1000.0 / 120.0; 240];
+        let s120 = compute_frametime_stats(&uniform_120);
+        assert!((s120.avg_fps - 120.0).abs() < 1e-6);
+        assert!((s120.low_1pct_fps - 120.0).abs() < 1e-6);
+        assert!((s120.low_0_01pct_fps - 120.0).abs() < 1e-6);
+        assert_eq!(s120.pct_over_16_67ms, 0.0);
+        assert_eq!(s120.hitch_count_33ms, 0);
+    }
+
+    #[test]
+    fn frametime_stats_10k_synthetic_spikes_match_exact_percentiles() {
+        // 10,000 frames:
+        // - 9,900 frames at 8.0 ms (125 FPS)
+        // -    99 frames at 20.0 ms (50 FPS, > 16.667 ms)
+        // -     1 frame  at 40.0 ms (25 FPS, > 33.333 ms)
+        let mut samples = vec![8.0; 10_000];
+        for s in samples.iter_mut().take(99) {
+            *s = 20.0;
+        }
+        samples[99] = 40.0;
+
+        let st = compute_frametime_stats(&samples);
+        assert_eq!(st.frame_count, 10_000);
+        assert!((st.min_frame_ms - 8.0).abs() < 1e-6);
+        assert!((st.max_frame_ms - 40.0).abs() < 1e-6);
+
+        // Slowest 1% (100 frames): 1x40 + 99x20 = 2020 -> mean 20.2 ms
+        assert!((st.p99_ms - 20.0).abs() < 1e-6);
+        assert!((st.low_1pct_fps - (1000.0 / 20.2)).abs() < 1e-6);
+
+        // Slowest 0.1% (10 frames): 1x40 + 9x20 = 220 -> mean 22.0 ms
+        assert!((st.p999_ms - 20.0).abs() < 1e-6);
+        assert!((st.low_0_1pct_fps - (1000.0 / 22.0)).abs() < 1e-6);
+
+        // Slowest 0.01% (1 frame): 1x40 = 40.0 ms
+        assert!((st.p9999_ms - 40.0).abs() < 1e-6);
+        assert!((st.low_0_01pct_fps - 25.0).abs() < 1e-6);
+
+        // Hitch counts and percentages
+        assert!((st.pct_over_16_67ms - 1.0).abs() < 1e-6);
+        assert!((st.pct_over_33_33ms - 0.01).abs() < 1e-6);
+        assert_eq!(st.hitch_count_33ms, 1);
+
+        // Backwards-compatible tuple helper matches exactly
+        let (avg, l1, l01) = compute_fps_percentiles(&samples);
+        assert!((avg - st.avg_fps).abs() < 1e-9);
+        assert!((l1 - st.low_1pct_fps).abs() < 1e-9);
+        assert!((l01 - st.low_0_1pct_fps).abs() < 1e-9);
+    }
+
+    #[test]
+    fn traversal_preset_parses_cleanly() {
+        assert_eq!(
+            WorkloadPreset::from_str_cli("traversal").unwrap(),
+            WorkloadPreset::Traversal
+        );
+        assert_eq!(
+            WorkloadPreset::from_str_cli("streaming").unwrap(),
+            WorkloadPreset::Traversal
+        );
+        assert_eq!(WorkloadPreset::Traversal.cli_name(), "traversal");
     }
 }

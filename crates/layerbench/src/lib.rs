@@ -13,3 +13,4 @@ pub mod runner;
 pub mod scene;
 pub mod sha256;
 pub mod ssim;
+pub mod traversal;

@@ -3,6 +3,7 @@
 pub mod d3d12_heavy;
 pub mod d3d12_probe;
 pub mod d3d12_scene;
+pub mod d3d12_traversal;
 pub mod d3d12_v3;
 pub mod dx12;
 pub mod ffi;
@@ -129,4 +130,11 @@ fn populate_basic_host_metadata(host: &mut HostMetadata) {
 
 pub fn run_interactive(pak_path: &Path, settings: &LabSettings) -> Result<(), String> {
     window::run_interactive(pak_path, settings)
+}
+
+pub fn run_traversal(
+    config: &crate::traversal::TraversalConfig,
+    screenshot_path: Option<&Path>,
+) -> crate::traversal::TraversalReport {
+    d3d12_traversal::run_traversal_benchmark(config, screenshot_path)
 }

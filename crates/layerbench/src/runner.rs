@@ -7,6 +7,7 @@ use crate::lab::{
 };
 use crate::pak::write_deterministic_pak;
 use crate::platform::{self, GauntletOutput, RunOptions, validate_suite_filter};
+use crate::traversal::{DEFAULT_TRAVERSAL_FRAMES_PER_PASS, TraversalConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +28,11 @@ pub enum CliMode {
     Interactive {
         pak_path: PathBuf,
         settings: LabSettings,
+    },
+    Traversal {
+        out_json: PathBuf,
+        screenshot: Option<PathBuf>,
+        config: TraversalConfig,
     },
     GeneratePak {
         pak_path: PathBuf,
@@ -74,11 +80,13 @@ where
     let mut want_auto = false;
     let mut implied_auto = false;
     let mut want_interactive = false;
+    let mut want_traversal = false;
     let mut want_gen_pak = false;
     let mut torture = false;
     let mut suite_filter: Option<String> = None;
     let mut out_json = PathBuf::from("reports").join("layerbench-report.json");
     let mut screenshot = PathBuf::from("reports").join("layerbench_frame.png");
+    let mut explicit_screenshot = false;
     let mut capture_hud: Option<PathBuf> = None;
     let mut pak_path = None;
     let mut res_target = ResolutionTarget::default();
@@ -89,6 +97,10 @@ where
     let mut explicit_threads: Option<u32> = None;
     let mut explicit_lights: Option<u32> = None;
     let mut explicit_sharpness = false;
+    let mut explicit_width: Option<u32> = None;
+    let mut explicit_height: Option<u32> = None;
+    let mut traversal_frames: usize = DEFAULT_TRAVERSAL_FRAMES_PER_PASS;
+    let mut headless = false;
 
     let mut i = 1usize;
     while i < raw.len() {
@@ -97,6 +109,8 @@ where
             "-V" | "--version" => return Ok(CliMode::Version),
             "--auto" => want_auto = true,
             "--interactive" => want_interactive = true,
+            "--traversal" => want_traversal = true,
+            "--headless" | "--no-window" => headless = true,
             "--generate-pak" => want_gen_pak = true,
             "--torture" => {
                 torture = true;
@@ -112,11 +126,11 @@ where
                 suite_filter = Some(v.clone());
                 want_auto = true;
             }
-            "--out" => {
+            "--out" | "--report" => {
                 i += 1;
                 let v = raw
                     .get(i)
-                    .ok_or_else(|| "--out requires a file path".to_string())?;
+                    .ok_or_else(|| "--out/--report requires a file path".to_string())?;
                 out_json = PathBuf::from(v);
             }
             "--screenshot" => {
@@ -125,6 +139,46 @@ where
                     .get(i)
                     .ok_or_else(|| "--screenshot requires a file path".to_string())?;
                 screenshot = PathBuf::from(v);
+                explicit_screenshot = true;
+            }
+            "--width" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--width requires a pixel width (64..7680)".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --width '{v}'. Expected 64..7680"))?;
+                if !(64..=7680).contains(&n) {
+                    return Err(format!("--width {n} out of range 64..7680"));
+                }
+                explicit_width = Some(n);
+            }
+            "--height" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--height requires a pixel height (64..4320)".to_string())?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --height '{v}'. Expected 64..4320"))?;
+                if !(64..=4320).contains(&n) {
+                    return Err(format!("--height {n} out of range 64..4320"));
+                }
+                explicit_height = Some(n);
+            }
+            "--frames" => {
+                i += 1;
+                let v = raw
+                    .get(i)
+                    .ok_or_else(|| "--frames requires a frame count (8..50000)".to_string())?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --frames '{v}'. Expected 8..50000"))?;
+                if !(8..=50_000).contains(&n) {
+                    return Err(format!("--frames {n} out of range 8..50000"));
+                }
+                traversal_frames = n;
             }
             "--capture-hud" => {
                 i += 1;
@@ -274,11 +328,16 @@ where
             }
             "--preset" => {
                 i += 1;
-                let v = raw
-                    .get(i)
-                    .ok_or_else(|| "--preset requires standard|heavy|extreme".to_string())?;
-                explicit_preset = Some(WorkloadPreset::from_str_cli(v)?);
-                implied_auto = true;
+                let v = raw.get(i).ok_or_else(|| {
+                    "--preset requires standard|heavy|extreme|traversal".to_string()
+                })?;
+                let preset = WorkloadPreset::from_str_cli(v)?;
+                explicit_preset = Some(preset);
+                if preset == WorkloadPreset::Traversal {
+                    want_traversal = true;
+                } else {
+                    implied_auto = true;
+                }
             }
             "--heavy" => {
                 explicit_preset = Some(WorkloadPreset::Heavy);
@@ -346,15 +405,40 @@ where
         settings.sanitize();
     }
 
+    if want_interactive && want_traversal && explicit_preset == Some(WorkloadPreset::Traversal) {
+        // Allow `--interactive --preset traversal` to open interactive mode
+        want_traversal = false;
+    }
+
     let resolved_pak = pak_path.unwrap_or_else(default_pak_path);
-    let selected = u8::from(want_auto) + u8::from(want_interactive) + u8::from(want_gen_pak);
+    let selected = u8::from(want_auto)
+        + u8::from(want_interactive)
+        + u8::from(want_traversal)
+        + u8::from(want_gen_pak);
     if selected > 1 {
         return Err(
-            "Specify only one of --auto/--suite/--torture, --interactive, or --generate-pak"
+            "Specify only one of --auto/--suite/--torture, --traversal, --interactive, or --generate-pak"
                 .to_string(),
         );
     }
-    if want_interactive {
+    if want_traversal {
+        let (def_w, def_h) = settings.resolution.dimensions();
+        let width = explicit_width.unwrap_or(def_w);
+        let height = explicit_height.unwrap_or(def_h);
+        Ok(CliMode::Traversal {
+            out_json,
+            screenshot: explicit_screenshot.then_some(screenshot),
+            config: TraversalConfig {
+                width,
+                height,
+                frames_per_pass: traversal_frames,
+                headless: true,
+                save_screenshot: explicit_screenshot,
+                ..TraversalConfig::default()
+            },
+        })
+    } else if want_interactive {
+        let _ = headless;
         Ok(CliMode::Interactive {
             pak_path: resolved_pak,
             settings,
@@ -364,6 +448,7 @@ where
             pak_path: resolved_pak,
         })
     } else if want_auto {
+        let _ = (explicit_width, explicit_height, traversal_frames, headless);
         // In `--auto` standard matrix/baseline mode without explicit lights/sharpness, default to reference-exact clean scene
         if explicit_lights.is_none() && settings.workload_preset == WorkloadPreset::Standard {
             settings.point_lights = 0;
@@ -401,17 +486,34 @@ pub fn print_help() {
         "                        [--res 720p|1080p|1440p|4k|matrix] [--suite <filter>] [--torture]"
     );
     println!(
-        "                        [--out <report.json>] [--screenshot <frame.png>] [--capture-hud <hud.png>]"
+        "                        [--out|--report <report.json>] [--screenshot <frame.png>] [--capture-hud <hud.png>]"
     );
     println!(
-        "  LayerBench.exe --interactive [--preset standard|heavy|extreme] [--res 720p|1080p|1440p|4k] [stress flags...]"
+        "  LayerBench.exe --traversal [--preset traversal] [--width <px>] [--height <px>] [--frames <N>]"
+    );
+    println!(
+        "                             [--res 720p|1080p|1440p|4k] [--report|--out <report.json>] [--headless|--no-window]"
+    );
+    println!("                             [--screenshot <frame.png>]");
+    println!(
+        "  LayerBench.exe --interactive [--preset standard|heavy|extreme|traversal] [--res 720p|1080p|1440p|4k] [stress flags...]"
     );
     println!("  LayerBench.exe --generate-pak [--pak <scene.pak>]");
     println!("  LayerBench.exe --help | --version");
     println!();
-    println!("STRESS & RENDER FLAGS (for both --auto and --interactive):");
+    println!("STRESS & RENDER FLAGS (for --auto, --traversal, and --interactive):");
     println!(
-        "  --preset <standard|heavy|extreme>       Workload preset (alias: --heavy for heavy @ 80% VRAM)"
+        "  --preset <standard|heavy|extreme|traversal>  Workload preset (--heavy = heavy @ 80% VRAM, --traversal = streaming stutter)"
+    );
+    println!(
+        "  --width <64..7680> --height <64..4320>       Explicit render dimensions for --traversal"
+    );
+    println!(
+        "  --frames <8..50000>                          Frames per cold/warm pass in --traversal (default: 120)"
+    );
+    println!("  --report <path>                              Alias for --out <report.json>");
+    println!(
+        "  --headless | --no-window                     Run offscreen without opening a window"
     );
     println!(
         "  --vram-target <off|50%|75%|80%|85%|92%> Closed-loop adaptive VRAM streaming target (% of live budget)"
@@ -467,6 +569,11 @@ pub fn execute_cli(mode: CliMode) -> i32 {
                 }
             }
         }
+        CliMode::Traversal {
+            out_json,
+            screenshot,
+            config,
+        } => run_traversal(&out_json, screenshot.as_deref(), &config),
         CliMode::Auto {
             out_json,
             screenshot,
@@ -474,6 +581,25 @@ pub fn execute_cli(mode: CliMode) -> i32 {
             opts,
         } => run_auto(&out_json, &screenshot, &pak_path, &opts),
     }
+}
+
+fn run_traversal(out_json: &Path, screenshot: Option<&Path>, config: &TraversalConfig) -> i32 {
+    let report = platform::run_traversal(config, screenshot);
+    report.print_summary(LAYERBENCH_VERSION, out_json);
+
+    let report_json = report.to_json(LAYERBENCH_VERSION, &utc_timestamp_now());
+    if let Some(parent) = out_json.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        eprintln!("Failed creating report directory {}: {e}", parent.display());
+        return 1;
+    }
+    if let Err(e) = fs::write(out_json, report_json.to_pretty_string()) {
+        eprintln!("Failed writing JSON report {}: {e}", out_json.display());
+        return 1;
+    }
+    if report.passed { 0 } else { 1 }
 }
 
 fn run_auto(out_json: &Path, screenshot: &Path, pak_path: &Path, opts: &RunOptions) -> i32 {
@@ -583,34 +709,36 @@ fn print_console_summary(
     if !out.matrix.is_empty() {
         println!(" [Resolution Matrix]");
         println!(
-            "   {:<6} | {:<10} | {:<5} | {:>8} | {:>7} | {:>7} | {:>7} | {:>7} | {:>5} | {:>13} | {:>6}",
+            "   {:<6} | {:<10} | {:<5} | {:>7} | {:>6} | {:>7} | {:>7} | {:>6} | {:>6} | {:>6} | {:>3} | {:>6} | {:>6}",
             "Preset",
             "Resolution",
             "RT",
             "Avg FPS",
-            "1% Low",
+            "1%Low",
             "0.1%Low",
+            "0.01%L",
+            "Max ms",
+            ">16.7%",
+            ">33.3%",
+            "H33",
             "GPU ms",
-            "Tris",
-            "Indir",
-            "VRAM (MiB)",
             "SSIM"
         );
         for m in &out.matrix {
-            let tris_m = m.triangles_per_frame as f64 / 1_000_000.0;
             println!(
-                "   {:<6} | {:<10} | {:<5} | {:>8.1} | {:>7.1} | {:>7.1} | {:>7.2} | {:>6.2}M | {:>5} | {:>5.0}/{:<7.0} | {:>6.4}",
+                "   {:<6} | {:<10} | {:<5} | {:>7.1} | {:>6.1} | {:>7.1} | {:>7.1} | {:>6.2} | {:>5.1}% | {:>5.1}% | {:>3} | {:>6.2} | {:>6.4}",
                 m.preset,
                 m.resolution,
                 m.rt_mode,
                 m.avg_fps,
                 m.one_percent_low_fps,
                 m.point_one_percent_low_fps,
+                m.low_0_01pct_fps,
+                m.max_frame_ms,
+                m.pct_over_16_67ms,
+                m.pct_over_33_33ms,
+                m.hitch_count_33ms,
                 m.gpu_ms,
-                tris_m,
-                m.indirect_batches,
-                m.vram_used_mb,
-                m.vram_budget_mb,
                 m.ssim
             );
         }
@@ -779,10 +907,23 @@ fn build_report_json(
             "one_percent_low_fps",
             JsonValue::from(m.one_percent_low_fps),
         );
+        mo.push_field("low_1pct_fps", JsonValue::from(m.one_percent_low_fps));
+        mo.push_field("p99_ms", JsonValue::from(m.p99_ms));
         mo.push_field(
             "point_one_percent_low_fps",
             JsonValue::from(m.point_one_percent_low_fps),
         );
+        mo.push_field(
+            "low_0_1pct_fps",
+            JsonValue::from(m.point_one_percent_low_fps),
+        );
+        mo.push_field("p999_ms", JsonValue::from(m.p999_ms));
+        mo.push_field("low_0_01pct_fps", JsonValue::from(m.low_0_01pct_fps));
+        mo.push_field("p9999_ms", JsonValue::from(m.p9999_ms));
+        mo.push_field("pct_over_16_67ms", JsonValue::from(m.pct_over_16_67ms));
+        mo.push_field("pct_over_33_33ms", JsonValue::from(m.pct_over_33_33ms));
+        mo.push_field("hitch_count_33ms", JsonValue::from(m.hitch_count_33ms));
+        mo.push_field("max_frame_ms", JsonValue::from(m.max_frame_ms));
         mo.push_field("gpu_ms", JsonValue::from(m.gpu_ms));
         mo.push_field("vram_used_mb", JsonValue::from(m.vram_used_mb));
         mo.push_field("vram_budget_mb", JsonValue::from(m.vram_budget_mb));
@@ -1023,6 +1164,82 @@ mod tests {
             }
             _ => panic!("Expected Interactive mode"),
         }
+    }
+
+    #[test]
+    fn cli_parses_traversal_flags_and_aliases() {
+        let m1 = parse_args([
+            "LayerBench.exe",
+            "--traversal",
+            "--width",
+            "1920",
+            "--height",
+            "1080",
+            "--frames",
+            "240",
+            "--report",
+            "reports/traversal.json",
+            "--headless",
+            "--screenshot",
+            "reports/trav.png",
+        ])
+        .unwrap();
+        match m1 {
+            CliMode::Traversal {
+                out_json,
+                screenshot,
+                config,
+            } => {
+                assert_eq!(out_json, PathBuf::from("reports/traversal.json"));
+                assert_eq!(screenshot, Some(PathBuf::from("reports/trav.png")));
+                assert_eq!(config.width, 1920);
+                assert_eq!(config.height, 1080);
+                assert_eq!(config.frames_per_pass, 240);
+                assert!(config.headless);
+                assert!(config.save_screenshot);
+            }
+            _ => panic!("Expected Traversal mode"),
+        }
+
+        let m2 = parse_args([
+            "LayerBench.exe",
+            "--preset",
+            "traversal",
+            "--res",
+            "1440p",
+            "--no-window",
+            "--out",
+            "out.json",
+        ])
+        .unwrap();
+        match m2 {
+            CliMode::Traversal {
+                out_json,
+                screenshot,
+                config,
+            } => {
+                assert_eq!(out_json, PathBuf::from("out.json"));
+                assert!(screenshot.is_none());
+                assert_eq!(config.width, 2560);
+                assert_eq!(config.height, 1440);
+                assert_eq!(config.frames_per_pass, DEFAULT_TRAVERSAL_FRAMES_PER_PASS);
+                assert!(config.headless);
+            }
+            _ => panic!("Expected Traversal mode from --preset traversal"),
+        }
+
+        let m_interactive =
+            parse_args(["LayerBench.exe", "--interactive", "--preset", "traversal"]).unwrap();
+        match m_interactive {
+            CliMode::Interactive { settings, .. } => {
+                assert_eq!(settings.workload_preset, WorkloadPreset::Traversal);
+            }
+            _ => panic!("Expected Interactive mode with traversal preset"),
+        }
+
+        assert!(parse_args(["LayerBench.exe", "--auto", "--traversal"]).is_err());
+        assert!(parse_args(["LayerBench.exe", "--traversal", "--frames", "2"]).is_err());
+        assert!(parse_args(["LayerBench.exe", "--traversal", "--width", "16"]).is_err());
     }
 
     #[test]

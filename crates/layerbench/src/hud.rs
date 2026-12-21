@@ -1038,10 +1038,10 @@ fn paint_telemetry_widget(
     );
     y += 38 * sc;
 
-    // 1% Low / 0.1% Low line
+    // 1% / 0.1% / 0.01% Low line
     let lows = format!(
-        "1% Low: {:>5.1} FPS   |   0.1% Low: {:>5.1} FPS",
-        tele.one_pct_low_fps, tele.point_one_pct_low_fps
+        "1% {:>4.1} | 0.1% {:>4.1} | 0.01% {:>4.1} FPS",
+        tele.one_pct_low_fps, tele.point_one_pct_low_fps, tele.low_0_01pct_fps
     );
     ctx.draw_text(tr.x + pad, y, sc, &lows, COL_INK);
     y += 22 * sc;
@@ -1054,9 +1054,15 @@ fn paint_telemetry_widget(
         .fold(0.5f32, f32::max);
     let max_ms = (peak_ms * 1.45).clamp(2.0, 60.0);
     let scale_lbl = if max_ms < 10.0 {
-        format!("Frametime History (0..{max_ms:.1} ms)")
+        format!(
+            "History (0..{max_ms:.1}ms) Max:{:.1} H33:{}",
+            tele.max_frame_ms, tele.hitch_count_33ms
+        )
     } else {
-        format!("Frametime History (0..{max_ms:.0} ms)")
+        format!(
+            "History (0..{max_ms:.0}ms) Max:{:.1} H33:{}",
+            tele.max_frame_ms, tele.hitch_count_33ms
+        )
     };
     ctx.draw_text(tr.x + pad, y, sc, &scale_lbl, COL_INK_MUTED);
     y += 18 * sc;

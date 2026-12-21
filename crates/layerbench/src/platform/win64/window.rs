@@ -38,7 +38,7 @@ use crate::hud::{
 use crate::json::JsonValue;
 use crate::lab::{
     BurstStatusSnapshot, HudAction, HudItem, LabSettings, LiveCpuWorkerPool, ResolutionPreset,
-    TelemetrySnapshot, WorkloadPreset, compute_fps_percentiles,
+    TelemetrySnapshot, WorkloadPreset, compute_frametime_stats,
 };
 use crate::math::Mat4;
 use crate::pak::{decode_mesh_bundle, decode_texture, ensure_and_verify_pak};
@@ -190,8 +190,8 @@ pub fn run_suite(pak_path: &Path, torture: bool) -> SuiteResult {
                 "{} frames: avg={:.2} FPS, 1%={:.2}, 0.1%={:.2}, jitter={:.2}%",
                 pacer.frames,
                 pacer.avg_fps,
-                pacer.one_pct_low_fps,
-                pacer.point_one_pct_low_fps,
+                pacer.stats.low_1pct_fps,
+                pacer.stats.low_0_1pct_fps,
                 pacer.jitter_pct
             ))
         },
@@ -305,12 +305,37 @@ pub fn run_suite(pak_path: &Path, torture: bool) -> SuiteResult {
     details.push_field("avg_fps", JsonValue::from(pacer.avg_fps));
     details.push_field(
         "one_percent_low_fps",
-        JsonValue::from(pacer.one_pct_low_fps),
+        JsonValue::from(pacer.stats.low_1pct_fps),
     );
+    details.push_field("low_1pct_fps", JsonValue::from(pacer.stats.low_1pct_fps));
+    details.push_field("p99_ms", JsonValue::from(pacer.stats.p99_ms));
     details.push_field(
         "point_one_percent_low_fps",
-        JsonValue::from(pacer.point_one_pct_low_fps),
+        JsonValue::from(pacer.stats.low_0_1pct_fps),
     );
+    details.push_field(
+        "low_0_1pct_fps",
+        JsonValue::from(pacer.stats.low_0_1pct_fps),
+    );
+    details.push_field("p999_ms", JsonValue::from(pacer.stats.p999_ms));
+    details.push_field(
+        "low_0_01pct_fps",
+        JsonValue::from(pacer.stats.low_0_01pct_fps),
+    );
+    details.push_field("p9999_ms", JsonValue::from(pacer.stats.p9999_ms));
+    details.push_field(
+        "pct_over_16_67ms",
+        JsonValue::from(pacer.stats.pct_over_16_67ms),
+    );
+    details.push_field(
+        "pct_over_33_33ms",
+        JsonValue::from(pacer.stats.pct_over_33_33ms),
+    );
+    details.push_field(
+        "hitch_count_33ms",
+        JsonValue::from(pacer.stats.hitch_count_33ms),
+    );
+    details.push_field("max_frame_ms", JsonValue::from(pacer.stats.max_frame_ms));
     details.push_field("jitter_pct", JsonValue::from(pacer.jitter_pct));
 
     let summary = if passed {
@@ -556,10 +581,9 @@ fn test_winsock2_nonblocking_safety(clock: &QpcClock) -> Result<String, String> 
 struct PacerMetrics {
     frames: usize,
     avg_fps: f64,
-    one_pct_low_fps: f64,
-    point_one_pct_low_fps: f64,
     jitter_pct: f64,
     max_frame_ms: f64,
+    stats: crate::lab::FrametimeStats,
 }
 
 fn run_closed_loop_pacer(clock: &QpcClock, frames: usize) -> PacerMetrics {
@@ -620,28 +644,18 @@ fn run_closed_loop_pacer(clock: &QpcClock, frames: usize) -> PacerMetrics {
         unsafe { CloseHandle(timer) };
     }
 
-    let sum_ms: f64 = frame_ms.iter().sum();
-    let mean_ms = sum_ms / frame_ms.len() as f64;
-    let avg_fps = 1000.0 / mean_ms;
-
-    let mut sorted = frame_ms.clone();
-    sorted.sort_by(|a, b| b.total_cmp(a));
-    let n_1pct = (sorted.len() / 100).max(1);
-    let n_01pct = (sorted.len() / 1000).max(1);
-    let avg_1pct_ms = sorted[..n_1pct].iter().sum::<f64>() / n_1pct as f64;
-    let avg_01pct_ms = sorted[..n_01pct].iter().sum::<f64>() / n_01pct as f64;
-
+    let stats = compute_frametime_stats(&frame_ms);
+    let mean_ms = stats.avg_frame_ms.max(0.01);
     let variance =
         frame_ms.iter().map(|&x| (x - mean_ms).powi(2)).sum::<f64>() / frame_ms.len() as f64;
     let jitter_pct = (variance.sqrt() / mean_ms) * 100.0;
 
     PacerMetrics {
         frames,
-        avg_fps,
-        one_pct_low_fps: 1000.0 / avg_1pct_ms,
-        point_one_pct_low_fps: 1000.0 / avg_01pct_ms,
+        avg_fps: stats.avg_fps,
         jitter_pct,
-        max_frame_ms: sorted[0],
+        max_frame_ms: stats.max_frame_ms,
+        stats,
     }
 }
 
@@ -1314,10 +1328,8 @@ pub fn run_interactive(pak_path: &Path, initial_settings: &LabSettings) -> Resul
         hud_refresh_ms += dt_ms;
         if hud.dirty || hud_refresh_ms >= 100.0 || hud_rgba.is_empty() {
             let slice: Vec<f64> = frame_window.iter().copied().collect();
-            let (avg, l1, l01) = compute_fps_percentiles(&slice);
-            telemetry.fps = avg;
-            telemetry.one_pct_low_fps = l1;
-            telemetry.point_one_pct_low_fps = l01;
+            let ft_stats = compute_frametime_stats(&slice);
+            telemetry.apply_frametime_stats(&ft_stats);
             if let Some(ref r) = d3d_renderer {
                 let g = r.last_gpu_ms();
                 telemetry.gpu_ms = if g > 0.0 { g } else { dt_ms };

@@ -18,7 +18,7 @@ use crate::lab::{
     AdaptiveVramAction, AdaptiveVramController, AdaptiveVramStats, AdaptiveVramTarget,
     ComplexityLevel, GpuMemorySignal, LabSettings, LiveCpuWorkerPool, ResolutionMatrixEntry,
     ResolutionPreset, RtMode, TelemetrySnapshot, UpscalerMode, WorkloadPreset,
-    compute_fps_percentiles,
+    compute_frametime_stats,
 };
 use crate::math::Mat4;
 use crate::pak::{
@@ -3706,7 +3706,10 @@ pub fn run_resolution_matrix_benchmark(
                 gpu_ms_sum += if g > 0.0 { g } else { dt };
             }
 
-            let (avg_fps, low_1, low_01) = compute_fps_percentiles(&frame_times);
+            let ft_stats = compute_frametime_stats(&frame_times);
+            let avg_fps = ft_stats.avg_fps;
+            let low_1 = ft_stats.low_1pct_fps;
+            let low_01 = ft_stats.low_0_1pct_fps;
             let avg_gpu_ms = gpu_ms_sum / (frames_per_pass as f64);
             let (vram_used, vram_budget) = r.query_vram_mb();
             let vram_stats = r.adaptive_vram_stats(pass_settings.vram_target);
@@ -3724,9 +3727,7 @@ pub fn run_resolution_matrix_benchmark(
             let ssim = compute_rgba_ssim(640, 360, &down, &ref_640x360);
 
             if rt_mode == first_rt && res == target_tele_res {
-                hud_telemetry.fps = avg_fps;
-                hud_telemetry.one_pct_low_fps = low_1;
-                hud_telemetry.point_one_pct_low_fps = low_01;
+                hud_telemetry.apply_frametime_stats(&ft_stats);
                 hud_telemetry.gpu_ms = avg_gpu_ms;
                 hud_telemetry.frame_ms = 1000.0 / avg_fps.max(1.0);
                 hud_telemetry.vram_used_mb = vram_used;
@@ -3784,6 +3785,14 @@ pub fn run_resolution_matrix_benchmark(
                 avg_fps,
                 one_percent_low_fps: low_1,
                 point_one_percent_low_fps: low_01,
+                low_0_01pct_fps: ft_stats.low_0_01pct_fps,
+                p99_ms: ft_stats.p99_ms,
+                p999_ms: ft_stats.p999_ms,
+                p9999_ms: ft_stats.p9999_ms,
+                pct_over_16_67ms: ft_stats.pct_over_16_67ms,
+                pct_over_33_33ms: ft_stats.pct_over_33_33ms,
+                hitch_count_33ms: ft_stats.hitch_count_33ms,
+                max_frame_ms: ft_stats.max_frame_ms,
                 gpu_ms: avg_gpu_ms,
                 vram_used_mb: vram_used,
                 vram_budget_mb: vram_budget,

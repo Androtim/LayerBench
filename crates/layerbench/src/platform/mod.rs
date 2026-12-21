@@ -236,6 +236,21 @@ pub fn run_interactive(pak_path: &Path, settings: &LabSettings) -> Result<(), St
     }
 }
 
+/// Runs the fast-traversal streaming stutter benchmark (`--traversal` / `--preset traversal`).
+pub fn run_traversal(
+    config: &crate::traversal::TraversalConfig,
+    screenshot_path: Option<&Path>,
+) -> crate::traversal::TraversalReport {
+    #[cfg(windows)]
+    {
+        win64::run_traversal(config, screenshot_path)
+    }
+    #[cfg(not(windows))]
+    {
+        portable::run_traversal(config, screenshot_path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

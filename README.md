@@ -30,7 +30,23 @@ Runs all 9 test suites (**102 granular named edge-case sub-checks** on Win64), w
 .\LayerBench.exe --auto --res 1080p --screenshot reports\layerbench_1080p.png
 .\LayerBench.exe --auto --res 1440p --screenshot reports\layerbench_1440p.png
 .\LayerBench.exe --auto --res 4k    --screenshot reports\layerbench_4k.png
+
+# Fast-Traversal Streaming Stutter Mode (cold vs warm pass, dynamic streaming, PSO & descriptor churn)
+.\LayerBench.exe --traversal --width 1280 --height 720 --frames 120 --report reports\traversal.json --headless
+.\LayerBench.exe --preset traversal --res 1080p --frames 240 --report reports\traversal-1080p.json
 ```
+
+### Frametime Consistency & Hitch Metrics
+
+Resolution-matrix entries, Suite 08 pacing details, live HUD telemetry, and `--traversal` cold/warm pass reports include full frametime consistency and hitch telemetry while preserving all previous JSON keys:
+- `low_1pct_fps` / `p99_ms` (1% low, alongside legacy `one_percent_low_fps`)
+- `low_0_1pct_fps` / `p999_ms` (0.1% low, alongside legacy `point_one_percent_low_fps`)
+- `low_0_01pct_fps` / `p9999_ms` (0.01% low)
+- `pct_over_16_67ms` (percentage of frames > 16.667 ms)
+- `pct_over_33_33ms` (percentage of frames > 33.333 ms)
+- `hitch_count_33ms` and `max_frame_ms`
+
+`--traversal` / `--preset traversal` moves the camera rapidly across distinct procedural world zones, streams dynamic vertex/index buffers and mipmapped textures from an upload staging ring to default-heap resources, retires evicted zones behind fences (`FenceRetiredPool`), switches across 4 compiled HLSL shader/PSO variants, rotates shader-visible SRV descriptors, and measures both **cold pass** (first traversal warmup) and **warm pass** (repeat traversal) while verifying zero D3D12 errors and zero leaked GPU resources. Supports `--width`, `--height`, `--frames`, `--report` (alias for `--out`), `--res`, `--screenshot`, and `--headless` / `--no-window`.
 
 Target specific suites or run extended stress torture (`--torture`):
 

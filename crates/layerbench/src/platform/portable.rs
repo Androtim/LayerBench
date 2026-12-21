@@ -332,6 +332,14 @@ pub fn run_all_suites(
                         avg_fps: 60.0,
                         one_percent_low_fps: 59.0,
                         point_one_percent_low_fps: 58.0,
+                        low_0_01pct_fps: 58.0,
+                        p99_ms: 16.95,
+                        p999_ms: 17.24,
+                        p9999_ms: 17.24,
+                        pct_over_16_67ms: 0.0,
+                        pct_over_33_33ms: 0.0,
+                        hitch_count_33ms: 0,
+                        max_frame_ms: 17.24,
                         gpu_ms: 16.6,
                         vram_used_mb: 0.0,
                         vram_budget_mb: 0.0,
@@ -617,6 +625,115 @@ pub fn run_all_suites(
         screenshot,
         matrix,
         suites,
+    }
+}
+
+/// Portable CPU-only fast-traversal streaming simulation used on non-Windows hosts/CI.
+pub fn run_traversal(
+    config: &crate::traversal::TraversalConfig,
+    _screenshot_path: Option<&Path>,
+) -> crate::traversal::TraversalReport {
+    use crate::lab::compute_frametime_stats;
+    use crate::traversal::{
+        DEFAULT_MAX_RESIDENT_ZONES, FenceRetiredPool, TraversalPassReport, TraversalReport,
+        build_traversal_zones, synthesize_traversal_zone_payload, traversal_camera_for_frame,
+    };
+
+    let zone_specs = build_traversal_zones(config.zones);
+    let payloads: Vec<_> = zone_specs
+        .iter()
+        .map(synthesize_traversal_zone_payload)
+        .collect();
+    let frames = config.frames_per_pass.max(8);
+
+    let mut cold_pool = FenceRetiredPool::<usize>::new(DEFAULT_MAX_RESIDENT_ZONES);
+    let mut cold_ms = Vec::with_capacity(frames);
+    let mut cold_bytes = 0u64;
+    let mut cold_pso = 0u64;
+    let mut cold_desc = 0u64;
+    let mut cold_visited = vec![false; zone_specs.len()];
+    let mut last_var = usize::MAX;
+    for f in 0..frames {
+        let t0 = Instant::now();
+        cold_pool.collect_completed(f as u64);
+        let (zi, _cam) = traversal_camera_for_frame(&zone_specs, f, frames);
+        cold_visited[zi] = true;
+        if !cold_pool.is_resident(zi) {
+            cold_bytes += payloads[zi].total_bytes;
+            cold_pool.insert_and_schedule_evict(zi, zi, (f + 2) as u64);
+        }
+        cold_desc += 1;
+        let var = zone_specs[zi].shader_variant;
+        if var != last_var {
+            last_var = var;
+            cold_pso += 1;
+        }
+        cold_ms.push((t0.elapsed().as_secs_f64() * 1000.0).max(0.05));
+    }
+    cold_pool.drain_all();
+
+    let mut warm_ms = Vec::with_capacity(frames);
+    let mut warm_pso = 0u64;
+    let mut warm_desc = 0u64;
+    let mut warm_visited = vec![false; zone_specs.len()];
+    last_var = usize::MAX;
+    for f in 0..frames {
+        let t0 = Instant::now();
+        let (zi, _cam) = traversal_camera_for_frame(&zone_specs, f, frames);
+        warm_visited[zi] = true;
+        warm_desc += 1;
+        let var = zone_specs[zi].shader_variant;
+        if var != last_var {
+            last_var = var;
+            warm_pso += 1;
+        }
+        warm_ms.push((t0.elapsed().as_secs_f64() * 1000.0).max(0.05));
+    }
+
+    let leaks = cold_pool.leak_count();
+    TraversalReport {
+        backend: "portable-cpu".to_string(),
+        adapter_name: "Portable Reference Traversal Simulator".to_string(),
+        width: config.width,
+        height: config.height,
+        frames_per_pass: frames,
+        zones: zone_specs.len(),
+        cold_pass: TraversalPassReport {
+            pass_name: "cold".to_string(),
+            stats: compute_frametime_stats(&cold_ms),
+            zones_visited: cold_visited.iter().filter(|&&v| v).count(),
+            streams_performed: cold_pool.streams_total,
+            evictions_performed: cold_pool.evictions_total,
+            bytes_streamed: cold_bytes,
+            pso_switches: cold_pso,
+            descriptor_updates: cold_desc,
+            avg_gpu_ms: 0.0,
+            peak_vram_mb: 0.0,
+        },
+        warm_pass: TraversalPassReport {
+            pass_name: "warm".to_string(),
+            stats: compute_frametime_stats(&warm_ms),
+            zones_visited: warm_visited.iter().filter(|&&v| v).count(),
+            streams_performed: 0,
+            evictions_performed: 0,
+            bytes_streamed: 0,
+            pso_switches: warm_pso,
+            descriptor_updates: warm_desc,
+            avg_gpu_ms: 0.0,
+            peak_vram_mb: 0.0,
+        },
+        d3d12_errors: 0,
+        resource_leaks: leaks,
+        device_removed_reason: 0,
+        vram_before_mb: 0.0,
+        vram_peak_mb: 0.0,
+        vram_after_mb: 0.0,
+        vram_budget_mb: 0.0,
+        screenshot_path: String::new(),
+        screenshot_sha256: String::new(),
+        passed: leaks == 0,
+        notes: "Portable CPU traversal simulation completed (Win64 D3D12 runs on Windows)"
+            .to_string(),
     }
 }
 
